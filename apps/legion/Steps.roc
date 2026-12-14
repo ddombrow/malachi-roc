@@ -204,11 +204,12 @@ Steps := [].{
 	build! : Work.Ctx, Pipeline.Item => Try(List(Journal.Entry), [WorkFailed(Str)])
 	build! = |ctx, it| {
 		tree = Work.wt(ctx, it)
-		replaced = Work.install_checks!(ctx, it, tree, False)?
-		# Stage what is there, the approved checks included: git then shows
-		# the builder no change to a check file, which it could mistake for
-		# its own tampering and undo (as it did when revised checks met the
-		# old ones in the index).
+		_ = Work.install_checks!(ctx, it, tree, False)?
+		# Check files git shows as changed: revised since the last round (the
+		# check writer's revision is in the worktree, the old one staged).
+		# Stage them: a builder could take such a change for its own
+		# tampering and undo it (as one did).
+		revised_files = if it.round > 1 Work.unstaged!(ctx, it, Work.check_files!(ctx, it)?)? else []
 		Work.stage!(ctx, it)?
 		Work.share_spec!(ctx, it, tree)?
 		# Test-only work: the check writer's tests are the work, now in the
@@ -220,7 +221,7 @@ Steps := [].{
 			return Ok([Noted({ id: it.id, feedback: "" }), Fired({ id: it.id, trigger: "built", note: "" })])
 		}
 		later = if it.round > 1 "\n\nThis is round ${it.round.to_str()}. The worktree holds the previous round's work, staged; continue from it." else ""
-		revised = if it.round > 1 and !replaced.is_empty() "\n\nThe checks were revised since your last round; legion has put the approved versions in place (and staged them): ${Str.join_with(replaced, ", ")}. Do not restore older versions." else ""
+		revised = if revised_files.is_empty() "" else "\n\nThe checks were revised since your last round; legion has put the approved versions in place and staged them: ${Str.join_with(revised_files, ", ")}. Do not restore older versions."
 		feedback = if it.feedback == "" "" else "\n\n${it.feedback}"
 		task = "Implement the spec at .legion/SPEC.md.\n\nAcceptance checks: run `bash .checks/check.sh` from the repository root (your working directory). The checks' test files and that script are already in place; do not change them. A scout's notes on the relevant code are in .legion/brief.md.\n\nEnd your reply with a line `Commit: <subject>`: the subject line for the commit of this work.${later}${revised}${feedback}"
 		built = Work.ask!(ctx, "builder", tree, task)?

@@ -14,7 +14,7 @@ serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "process", "io-util", "sync", "time", "macros", "signal", "fs", "net"] }
 
 [workspace]
-members = [".", "viewer"]
+members = [".", "viewer", "tools/fake-malachi"]
 
 [profile.release]
 lto = true

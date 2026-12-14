@@ -1,0 +1,13 @@
+[package]
+name = "fake_malachi"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "A stand-in for malachi that plays scripted agents, for testing legion end to end without a model"
+
+[[bin]]
+name = "fake-malachi"
+path = "src/main.rs"
+
+[dependencies]
+serde_json = "1"

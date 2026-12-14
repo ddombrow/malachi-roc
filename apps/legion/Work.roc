@@ -204,6 +204,18 @@ Work := [].{
 		Ok({})
 	}
 
+	## Which of `paths` differ in the worktree from what is staged (changed,
+	## deleted, or new).
+	unstaged! : Ctx, Pipeline.Item, List(Str) => Try(List(Str), [WorkFailed(Str)])
+	unstaged! = |ctx, it, paths|
+		if paths.is_empty() {
+			Ok([])
+		} else {
+			git_link_ok!(ctx, it)?
+			out = git!(wt(ctx, it), ["ls-files", "--modified", "--others", "--"].concat(paths))?
+			Ok(Str.split_on(out, "\n").keep_if(|f| f != ""))
+		}
+
 	## The worktree's changes since the base, new files included.
 	diff! : Ctx, Pipeline.Item => Try(Str, [WorkFailed(Str)])
 	diff! = |ctx, it| {

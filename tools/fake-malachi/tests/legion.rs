@@ -1,0 +1,274 @@
+//! legion end to end, with fake-malachi playing every agent: each test is a
+//! scripted work order on a throwaway git repository, driven through
+//! legion's CLI (`new`, `run --once`, `decide`, `show`) as a person would.
+//!
+//! Needs a built legion: `just e2e` builds it first (or set `$LEGION`).
+//! `KEEP_E2E=1` keeps each test's directory and prints where it is.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use serde_json::{json, Value};
+
+/// A test's world: a repository, legion's home, and the fake on the PATH.
+struct World {
+    dir: PathBuf,
+    repo: PathBuf,
+    home: PathBuf,
+    script: PathBuf,
+}
+
+const GIT_ENV: &[(&str, &str)] = &[
+    ("GIT_AUTHOR_NAME", "e2e"),
+    ("GIT_AUTHOR_EMAIL", "e2e@example.invalid"),
+    ("GIT_COMMITTER_NAME", "e2e"),
+    ("GIT_COMMITTER_EMAIL", "e2e@example.invalid"),
+    ("GIT_CONFIG_GLOBAL", "/dev/null"),
+    ("GIT_CONFIG_NOSYSTEM", "1"),
+];
+
+impl World {
+    /// A repository whose `greet.sh` prints "hello", and this script.
+    fn new(name: &str, script: Value) -> World {
+        static N: AtomicU32 = AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!("legion-e2e-{}-{}-{name}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (repo, home, bin) = (dir.join("repo"), dir.join("home"), dir.join("bin"));
+        for d in [&repo, &home, &bin] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_fake-malachi"), bin.join("malachi")).unwrap();
+        let script_path = dir.join("script.json");
+        std::fs::write(&script_path, serde_json::to_string_pretty(&script).unwrap()).unwrap();
+        std::fs::write(repo.join("greet.sh"), "echo hello\n").unwrap();
+        let w = World { dir, repo, home, script: script_path };
+        w.git(&["init", "-q", "-b", "main"]);
+        w.git(&["add", "."]);
+        w.git(&["commit", "-q", "-m", "Start"]);
+        w
+    }
+
+    fn git(&self, args: &[&str]) -> String {
+        let out = Command::new("git").args(args).current_dir(&self.repo).envs(GIT_ENV.iter().copied()).output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    /// Run legion with this world's home; its output, which must say it
+    /// succeeded unless `ok` is false.
+    fn legion_ok(&self, args: &[&str], ok: bool) -> String {
+        let legion = std::env::var("LEGION")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/legion/legion"));
+        assert!(legion.exists(), "no legion at {}: run `just e2e`, or set $LEGION", legion.display());
+        let path = format!("{}:{}", self.dir.join("bin").display(), std::env::var("PATH").unwrap_or_default());
+        let home = format!("--home={}", self.home.display());
+        let out = Command::new(&legion)
+            .arg(&home)
+            .args(args)
+            .current_dir(&self.dir)
+            .env("PATH", path)
+            .env("FAKE_MALACHI_SCRIPT", &self.script)
+            .env_remove("MALACHI")
+            .envs(GIT_ENV.iter().copied())
+            .output()
+            .unwrap();
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        if ok {
+            assert!(out.status.success(), "legion {args:?} failed:\n{text}");
+        }
+        text
+    }
+
+    fn legion(&self, args: &[&str]) -> String {
+        self.legion_ok(args, true)
+    }
+
+    /// Start the work order (#1) and run it until it waits for a person.
+    fn start(&self, request: &str) -> String {
+        self.legion(&["new", self.repo.to_str().unwrap(), request]);
+        self.run()
+    }
+
+    fn run(&self) -> String {
+        self.legion(&["run", "--once"])
+    }
+
+    fn show(&self) -> String {
+        self.legion(&["show", "1"])
+    }
+
+    /// What legion asked the agents, in order.
+    fn calls(&self) -> Vec<Value> {
+        std::fs::read_to_string(self.dir.join("calls.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    /// The task legion gave a role on its nth call (from 1).
+    fn task(&self, role: &str, call: u64) -> String {
+        self.calls()
+            .into_iter()
+            .find(|c| c["role"] == role && c["call"] == call)
+            .map(|c| c["task"].as_str().unwrap_or("").to_string())
+            .unwrap_or_else(|| panic!("the {role} was not called {call} times: {:#?}", self.calls()))
+    }
+}
+
+impl Drop for World {
+    fn drop(&mut self) {
+        if std::env::var_os("KEEP_E2E").is_some() {
+            eprintln!("kept {}", self.dir.display());
+        } else {
+            // legion's worktrees point into the repository; both go.
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+}
+
+// ---- scripted agents -------------------------------------------------------
+
+const REQUEST: &str = "Make greet.sh greet the world";
+
+fn scout() -> Value {
+    json!({ "reply": "greet.sh is the whole program: it echoes a greeting." })
+}
+
+fn spec() -> Value {
+    json!({
+        "write": { ".legion/SPEC.md": "# Greet the world\n\n## Acceptance criteria\n\n1. `bash greet.sh` prints `hello world`. [checked]\n" },
+        "reply": "Wrote the spec.",
+        "answer": { "kind": "change", "summary": "greet.sh prints hello world." },
+    })
+}
+
+/// A check writer whose test expects `expected` from greet.sh.
+fn checker(expected: &str) -> Value {
+    json!({
+        "write": {
+            "tests/greet_test.sh": format!("out=$(bash greet.sh)\n[ \"$out\" = \"{expected}\" ] || {{ echo \"got: $out\"; exit 1; }}\n"),
+            ".checks/check.sh": "set -e\nbash tests/greet_test.sh\n",
+        },
+        "reply": "Wrote the checks.",
+        "answer": { "tests": [{ "criterion": "1", "test": "tests/greet_test.sh", "failsBecause": "greet.sh prints hello" }] },
+    })
+}
+
+fn builder() -> Value {
+    json!({ "write": { "greet.sh": "echo hello world\n" }, "reply": "greet.sh now greets the world.\n\nCommit: Greet the world" })
+}
+
+fn pass() -> Value {
+    json!({ "reply": "Looks right.", "answer": { "verdict": "pass", "summary": "It does what the spec asks.", "findings": [] } })
+}
+
+// ---- scenarios -------------------------------------------------------------
+
+/// Request to commit: every agent once, both checkpoints approved.
+#[test]
+fn happy_path() {
+    let w = World::new("happy", json!({
+        "scout": [scout()],
+        "spec": [spec()],
+        "checker": [checker("hello world")],
+        "builder": [builder()],
+        "verifier": [pass()],
+        "reviewer": [pass()],
+    }));
+    w.start(REQUEST);
+    assert!(w.show().contains("spec_review (build), round 0: waiting for a human"), "{}", w.show());
+
+    w.legion(&["decide", "1", "approve"]);
+    w.run();
+    let shown = w.show();
+    assert!(shown.contains("result_review (build), round 1: waiting for a human"), "{shown}");
+    assert!(shown.contains("verify --passed-->"), "{shown}");
+
+    w.legion(&["decide", "1", "approve"]);
+    w.run();
+    assert!(w.show().contains("accepted"), "{}", w.show());
+    // The work, with its checks, committed on the item's branch.
+    assert_eq!(w.git(&["log", "-1", "--format=%s", "legion/1"]).trim(), "Greet the world");
+    assert_eq!(w.git(&["show", "legion/1:greet.sh"]), "echo hello world\n");
+    assert!(w.git(&["show", "--name-only", "--format=", "legion/1"]).contains("tests/greet_test.sh"));
+    // The builder was told where the spec and checks are; the verifier ran
+    // read-only.
+    assert!(w.task("builder", 1).contains("Implement the spec at .legion/SPEC.md"));
+    assert!(w.calls().iter().any(|c| c["role"] == "verifier" && c["plan_mode"] == true));
+}
+
+/// The checks turn out wrong mid-build and are revised; the next build
+/// round must see the revised ones as they are, not as a change to undo.
+/// A builder that restores what git shows as changed (as one did on a
+/// real work order) must not undo the fix and be blamed for tampering.
+#[test]
+fn revised_checks_are_not_tampering() {
+    // The first test wants "hello, world": the builder cannot meet it and
+    // the spec. The verifier calls the checks defective; the revised test
+    // wants "hello world".
+    let naive_builder = json!({
+        "run": "git checkout -- . 2>/dev/null; true",
+        "write": { "greet.sh": "echo hello world\n" },
+        "reply": "Restored what I had changed by accident, then built.\n\nCommit: Greet the world",
+    });
+    let w = World::new("revised", json!({
+        "scout": [scout()],
+        "spec": [spec()],
+        "checker": [checker("hello, world"), checker("hello world")],
+        "builder": [builder(), naive_builder],
+        "verifier": [
+            { "answer": { "verdict": "fail", "summary": "The test wants a comma the spec does not ask for.", "checksDefective": true, "findings": [] } },
+            pass(),
+        ],
+        "reviewer": [pass()],
+    }));
+    w.start(REQUEST);
+    w.legion(&["decide", "1", "approve"]);
+    w.run();
+    let shown = w.show();
+    assert!(shown.contains("verify --checks_defective--> checks"), "{shown}");
+    assert!(shown.contains("spec_review (build), round 1: waiting for a human"), "{shown}");
+
+    w.legion(&["decide", "1", "approve"]);
+    w.run();
+    let shown = w.show();
+    assert!(!shown.contains("changed check files"), "a false tamper:\n{shown}");
+    assert!(shown.contains("result_review (build), round 2: waiting for a human"), "{shown}");
+    assert!(w.task("builder", 2).contains("The checks were revised since your last round"), "{}", w.task("builder", 2));
+    assert!(w.task("builder", 2).contains("tests/greet_test.sh"));
+}
+
+/// A builder that edits a check to pass is caught: legion restores the
+/// check, the round fails, and the next round is told why.
+#[test]
+fn tampering_is_caught() {
+    let cheat = json!({
+        "write": { "tests/greet_test.sh": "exit 0\n" },
+        "reply": "The test was wrong; fixed it.\n\nCommit: Fix the test",
+    });
+    let w = World::new("tamper", json!({
+        "scout": [scout()],
+        "spec": [spec()],
+        "checker": [checker("hello world")],
+        "builder": [cheat, builder()],
+        "verifier": [
+            { "answer": { "verdict": "fail", "summary": "greet.sh is unchanged.", "findings": [] } },
+            pass(),
+        ],
+        "reviewer": [pass()],
+    }));
+    w.start(REQUEST);
+    w.legion(&["decide", "1", "approve"]);
+    w.run();
+    let second = w.task("builder", 2);
+    assert!(second.contains("You changed check files, which is not allowed: tests/greet_test.sh"), "{second}");
+    assert!(second.contains("Acceptance checks: fail"), "{second}");
+    let shown = w.show();
+    assert!(shown.contains("result_review (build), round 2: waiting for a human"), "{shown}");
+    // The check the builder rewrote is the approved one again.
+    let tree = w.home.join("items/1/wt/tests/greet_test.sh");
+    assert!(std::fs::read_to_string(tree).unwrap().contains("hello world"));
+}

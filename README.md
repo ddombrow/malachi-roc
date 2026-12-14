@@ -195,6 +195,15 @@ just glue                               # after changing platform/Host.roc
 
 Build apps with `roc build --opt=size` until Roc's specialization bug is fixed.
 
+`just e2e` tests legion end to end without a model: `tools/fake-malachi`
+stands in for malachi (its RPC agents and `-exec`), playing each role from
+a script, and `tools/fake-malachi/tests/legion.rs` drives scripted work
+orders on throwaway repositories through legion's CLI: the happy path,
+checks revised mid-build, a builder tampering with a check. Each takes
+about a third of a second. A new scenario is a script of steps per role
+(files to write, a command to run, a reply, an answer, a failure); see the
+fake's doc comment.
+
 ## legion, in Roc (`apps/legion`)
 
 A port of [malachi-legion](../malachi-legion): a request goes through a

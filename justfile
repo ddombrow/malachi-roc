@@ -61,6 +61,14 @@ test:
     roc test apps/legion/Pages.roc
     roc test apps/legion/Roles.roc
 
+# legion end to end, with tools/fake-malachi playing the agents: scripted work
+# orders on throwaway repositories (tools/fake-malachi/tests/legion.rs), no model.
+# KEEP_E2E=1 keeps each test's directory.
+e2e *args: build
+    mkdir -p target/e2e
+    roc build {{roc_build_opt}} --output=target/e2e/legion apps/legion/main.roc
+    LEGION=$PWD/target/e2e/legion cargo test -q -p fake_malachi -- {{args}}
+
 # Build and run the legion port: just legion show | new "request" | decide 1 approve ...
 legion *args: build
     roc build {{roc_build_opt}} --output=apps/legion/legion apps/legion/main.roc
