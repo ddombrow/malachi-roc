@@ -333,3 +333,60 @@ fn spent_balance_is_a_failure() {
     assert!(shown.contains("failed: the checker: HTTP 402: insufficient balance; retry (decide revise) or reject"), "{shown}");
     assert!(!shown.contains("paused"), "{shown}");
 }
+
+/// A repository that fails its own quality gate gets no agents: the work
+/// order stops before the scout. Once the repository is fixed, a retry
+/// starts from the fixed commit.
+#[test]
+fn failing_gate_stops_before_any_agent() {
+    let w = World::new("gate-first", json!({
+        "scout": [scout()],
+        "spec": [spec()],
+        "checker": [checker("hello world")],
+    }));
+    let repo = w.repo.to_str().unwrap();
+    assert!(w.legion(&["gate", repo, "bash lint.sh"]).contains("quality gate `bash lint.sh`"));
+    w.start(REQUEST);
+    let shown = w.show();
+    assert!(shown.contains("fails its own quality gate (`bash lint.sh`) before any agent ran"), "{shown}");
+    assert!(w.calls().is_empty(), "agents ran: {:#?}", w.calls());
+    assert!(std::fs::read_to_string(w.home.join("items/1/logs/gate-0.txt")).unwrap().contains("[exit 127]"));
+
+    std::fs::write(w.repo.join("lint.sh"), "exit 0\n").unwrap();
+    w.git(&["add", "lint.sh"]);
+    w.git(&["commit", "-q", "-m", "Add lint"]);
+    let fixed = w.git(&["rev-parse", "HEAD"]);
+    w.legion(&["decide", "1", "revise"]);
+    w.run();
+    let shown = w.show();
+    assert!(shown.contains("spec_review (build), round 0: waiting for a human"), "{shown}");
+    assert!(w.home.join("items/1/wt/lint.sh").exists(), "the retry did not start from the fixed commit");
+    assert!(shown.contains(&fixed.trim()[..7]) || w.git(&["rev-parse", "legion/1"]) == fixed, "{shown}");
+}
+
+/// A round that passes its checks and verifier but fails the quality gate
+/// goes back to the builder with the gate's result.
+#[test]
+fn failing_gate_sends_the_round_back() {
+    let sloppy = json!({ "write": { "greet.sh": "echo hello world # TODO tidy\n" }, "reply": "Done.\n\nCommit: Greet the world" });
+    let w = World::new("gate-round", json!({
+        "scout": [scout()],
+        "spec": [spec()],
+        "checker": [checker("hello world")],
+        "builder": [sloppy, builder()],
+        "verifier": [pass(), pass()],
+        "reviewer": [pass()],
+    }));
+    std::fs::write(w.repo.join("lint.sh"), "! grep -q TODO greet.sh\n").unwrap();
+    w.git(&["add", "lint.sh"]);
+    w.git(&["commit", "-q", "-m", "Add lint"]);
+    w.legion(&["gate", w.repo.to_str().unwrap(), "bash lint.sh"]);
+    w.start(REQUEST);
+    w.legion(&["decide", "1", "approve"]);
+    w.run();
+    let shown = w.show();
+    assert!(shown.contains("result_review (build), round 2: waiting for a human"), "{shown}");
+    assert!(w.task("verifier", 1).contains("quality gate (`bash lint.sh`) failed; output: .legion/gate-1.txt"), "{}", w.task("verifier", 1));
+    assert!(w.task("builder", 2).contains("quality gate (`bash lint.sh`) failed"), "{}", w.task("builder", 2));
+    assert!(w.task("verifier", 2).contains("quality gate (`bash lint.sh`) passed"));
+}

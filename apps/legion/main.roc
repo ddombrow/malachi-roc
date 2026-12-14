@@ -6,6 +6,7 @@ import pf.File
 import pf.Stderr
 import pf.Stdout
 import pf.Viewer
+import Gate
 import Journal
 import Legion
 import Pipeline
@@ -30,6 +31,7 @@ usage =
 	\\                                     run items' steps; --once: until every item waits, then exit
 	\\  show [ID]                          items, or one item's history
 	\\  new [--workflow=W] REPO REQUEST    start an item for the git repository REPO (workflow build)
+	\\  gate REPO [CMD|none]               show or set the repository's quality gate, run on each round's work
 	\\  workflow NAME FILE.dot             define a workflow, or its next version, from DOT
 	\\  decide ID approve|revise|reject|review [REASON]
 	\\
@@ -72,12 +74,46 @@ main! = |args| {
 						}
 					}
 				match Cmd.exec!({ ..Cmd.new("git", ["rev-parse", "--show-toplevel"]), cwd: repo }) {
-					Ok(top) => |m| [Created({ id: Legion.next_id(m), repo: top.trim(), request: Str.join_with(words, " "), workflow })]
+					Ok(out) => {
+						top = out.trim()
+						# A project's first work order sets its gate.
+						found = Gate.detect!(top)
+						if Legion.gate(model, top).is_err() Stdout.line!(gate_line(top, found))? else {}
+						|m| {
+							created = Created({ id: Legion.next_id(m), repo: top, request: Str.join_with(words, " "), workflow })
+							if Legion.gate(m, top).is_err() [created, Gated({ repo: top, cmd: found.cmd })] else [created]
+						}
+					}
 					Err(_) => {
 						Stderr.line!("${repo} is not a git repository")?
 						return Err(Exit(2))
 					}
 				}
+			}
+			["gate", repo, .. as words] => {
+				top =
+					match Cmd.exec!({ ..Cmd.new("git", ["rev-parse", "--show-toplevel"]), cwd: repo }) {
+						Ok(out) => out.trim()
+						Err(_) => {
+							Stderr.line!("${repo} is not a git repository")?
+							return Err(Exit(2))
+						}
+					}
+				given = Str.join_with(words, " ").trim()
+				if given == "" {
+					match Legion.gate(model, top) {
+						Ok("") => Stdout.line!("${top}: no quality gate")?
+						Ok(cmd) => Stdout.line!("${top}: quality gate `${cmd}`")?
+						Err(NotSet) => {
+							found = Gate.detect!(top)
+							what = if found.cmd == "" "none (${found.why})" else "`${found.cmd}` (from ${found.why})"
+							Stdout.line!("${top}: no quality gate set yet; its first work order would get ${what}")?
+						}
+					}
+					return Ok({})
+				}
+				cmd = if given == "none" "" else given
+				|_| [Gated({ repo: top, cmd })]
 			}
 			["workflow", name, file] =>
 				match File.read!(file) {
@@ -105,7 +141,8 @@ main! = |args| {
 		Ok(after) =>
 			# A new item's id was chosen at the write; it is the last item.
 			match (batch(model), after.items.last()) {
-				([Created(_)], Ok(it)) => show!(after, it.id)
+				([Created(_), ..], Ok(it)) => show!(after, it.id)
+				([Gated(g)], _) => Stdout.line!(if g.cmd == "" "${g.repo}: no quality gate" else "${g.repo}: quality gate `${g.cmd}`")
 				([entry, ..], _) => show!(after, id_of(entry))
 				_ => Ok({})
 			}
@@ -173,7 +210,7 @@ drive! = |home, flags| {
 	var $going = True
 	while $going {
 		model = load!(home)?
-		ctx = { home, model: model_name, roles: "${home}/roles", agent_timeout_s: 1800, checks_timeout_s: 900, serving, doing: idle, profiles: [], node: Pipeline.here(Pipeline.new("", "", Workflow.build)) }
+		ctx = { home, model: model_name, gate: "", roles: "${home}/roles", agent_timeout_s: 1800, checks_timeout_s: 900, serving, doing: idle, profiles: [], node: Pipeline.here(Pipeline.new("", "", Workflow.build)) }
 		match model.commits.first() {
 			Ok(c) => {
 				it = Legion.find(model, c.id)?
@@ -203,7 +240,8 @@ drive! = |home, flags| {
 								if serving Site.tick!(home, model_name, doing) else {}
 								# The step's results are journaled only if the item is still
 								# where the step started.
-								match Steps.step!({ ..ctx, doing }, it) {
+								gate = gate_of!(home, model, it.repo)?
+								match Steps.step!({ ..ctx, doing, gate }, it) {
 									Ok(entries) => record!(home, [at(it)].concat(entries))?
 									Err(WorkFailed(msg)) => {
 										failed = [at(it), Fired({ id: it.id, trigger: "fail", note: msg })]
@@ -246,6 +284,28 @@ drive! = |home, flags| {
 	show!(load!(home)?, "")
 }
 
+## The repository's quality gate; one never set (a project from before
+## gates) is detected and journaled now.
+gate_of! : Str, Legion.Model, Str => Try(Str, _)
+gate_of! = |home, model, repo|
+	match Legion.gate(model, repo) {
+		Ok(cmd) => Ok(cmd)
+		Err(NotSet) => {
+			found = Gate.detect!(repo)
+			Stdout.line!(gate_line(repo, found))?
+			record!(home, [Gated({ repo, cmd: found.cmd })])?
+			Ok(found.cmd)
+		}
+	}
+
+gate_line : Str, { cmd : Str, why : Str } -> Str
+gate_line = |repo, found|
+	if found.cmd == "" {
+		"${repo}: no quality gate (${found.why}); set one with: legion gate ${repo} CMD"
+	} else {
+		"${repo}: quality gate `${found.cmd}` (from ${found.why}); change it with: legion gate ${repo} CMD|none"
+	}
+
 idle : { id : Str, what : Str, agent : Str }
 idle = { id: "", what: "", agent: "" }
 
@@ -275,6 +335,7 @@ id_of : Journal.Entry -> Str
 id_of = |entry|
 	match entry {
 		Defined(_) => ""
+		Gated(_) => ""
 		Created(e) => e.id
 		Based(e) => e.id
 		Noted(e) => e.id

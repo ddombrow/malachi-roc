@@ -302,6 +302,29 @@ How it is built:
 - `Profiles.roc`: agent profiles, and which one each agent uses.
 - `Limits.roc`: usage and rate limits in a failed step's error, and how
   long to wait them out.
+- `Gate.roc`: a project's quality gate, and detecting it.
+
+### Quality gate
+
+Each project has a **quality gate**: the repository's own check, such as
+its CI command (`Gate.roc`). It is detected when the project's first work
+order starts, as legion does: a `ci`, `check` or `test` recipe in the
+justfile, else such a Makefile target, else `go vet ./... && go test
+./...`, `cargo test --offline` or `npm test`. The project page edits it,
+and `legion gate REPO [CMD|none]` shows or sets it (a `gate` journal entry;
+empty is none). legion runs it:
+
+- first, on the base commit in the new worktree, before any agent: a
+  repository that fails its own gate would fail every round, so the step
+  fails there (output in `logs/gate-0.txt`), the worktree and branch go,
+  and a retry starts over from the repository's HEAD then;
+- in every verify step, after the acceptance checks: its result goes to
+  the verifier (`.legion/gate-N.txt`), a round passes only if the gate
+  does, and a failing gate sends the round back to the builder with it.
+
+It runs sandboxed like the checks, with no network, so it must work from
+what is on disk; gitignored dependency directories are not linked into
+worktrees yet.
 
 ### Workflows and agent profiles
 
@@ -354,8 +377,7 @@ Where it differs from legion:
   Each run's model, turns, tokens, cost and time
   are journaled with it (`ran`, from `agent.usage!()`) and shown on the
   item page; a running step shows no live timer yet.
-- No quality gate, syntax check, linked directories, or Go-specific
-  baseline reading (only "the checks already pass" is caught).
+- No syntax check, linked directories, or Go-specific baseline reading (only "the checks already pass" is caught).
 - Test-only work (an addition): the spec agent answers whether the
   request asks only for tests (`spec/kind.txt`). If so, the check writer's
   tests are the work: they must pass on today's code rather than fail, and
@@ -364,7 +386,8 @@ Where it differs from legion:
 
 ## Next
 
-- legion: steps of different items at once; a gate; a live timer for the
+- legion: steps of different items at once; linked dependency directories for the
+  gate; a live timer for the
   running step; editing workflow graphs on the page, a
   test-only workflow in place of `spec/kind.txt`; profile presets;
   role-prompt overrides on nodes.

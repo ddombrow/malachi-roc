@@ -16,10 +16,20 @@ Legion := [].{
 		## Results a human accepted whose commit has not landed yet. They
 		## survive a restart, so the driver can finish them.
 		commits : List({ id : Str, override : Bool, reason : Str }),
+		## Each project's quality gate, by repository (`Gate`; "" for none).
+		gates : List({ repo : Str, cmd : Str }),
 	}
 
 	empty : Model
-	empty = { workflows: [], items: [], commits: [] }
+	empty = { workflows: [], items: [], commits: [], gates: [] }
+
+	## The repository's quality gate, if one was ever set (even to none).
+	gate : Model, Str -> Try(Str, [NotSet])
+	gate = |model, repo|
+		match model.gates.find_first(|g| g.repo == repo) {
+			Ok(g) => Ok(g.cmd)
+			Err(_) => Err(NotSet)
+		}
 
 	## The latest version of a workflow: the journal's, or a built-in one.
 	workflow : Model, Str -> Try(Workflow.Def, [NotFound])
@@ -101,6 +111,7 @@ Legion := [].{
 					}
 					Err(_) => Err(Refused("item ${e.id} has no commit waiting"))
 				}
+			Gated(e) => Ok({ ..model, gates: model.gates.keep_if(|g| g.repo != e.repo).append({ repo: e.repo, cmd: e.cmd.trim() }) })
 			Based(e) => change(model, e.id, |it| Ok({ ..it, base: e.base }))
 			Noted(e) => change(model, e.id, |it| Ok({ ..it, feedback: e.feedback }))
 			Ran(e) => change(model, e.id, |it| Ok({ ..it, runs: it.runs.append({ role: e.role, round: e.round, ok: e.ok, spent: e.spent }) }))
@@ -251,4 +262,12 @@ expect {
 			Err(_) => False
 		}
 	ok and bad.is_err() and none == Err(Refused("there is no workflow nope"))
+}
+
+# A gate set again replaces the last; "" is none, and still set.
+expect {
+	match Legion.apply_all(Legion.empty, [Gated({ repo: "/r", cmd: "just test" }), Gated({ repo: "/r", cmd: "" })]) {
+		Ok(m) => Legion.gate(m, "/r") == Ok("") and Legion.gate(m, "/other") == Err(NotSet) and m.gates.len() == 1
+		Err(_) => False
+	}
 }

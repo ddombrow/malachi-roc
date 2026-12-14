@@ -36,9 +36,11 @@ Work := [].{
 	## `doing`: the item and step in progress, for them.
 	## What steps run with. `model` is legion's `--model`, for profiles that
 	## name none; `profiles` and `node` (the step's) choose each agent's.
+	## `gate`: the item's project's quality gate ("" for none).
 	Ctx : {
 		home : Str,
 		model : Str,
+		gate : Str,
 		roles : Str,
 		agent_timeout_s : U64,
 		checks_timeout_s : U64,
@@ -163,6 +165,24 @@ Work := [].{
 			_ = git!(it.repo, ["worktree", "add", "-q", "-b", branch(it), path, base])?
 			Ok({ base, made: True })
 		}
+	}
+
+	## Undo `ensure_worktree!`: the worktree and its branch.
+	unmake_worktree! : Ctx, Pipeline.Item => {}
+	unmake_worktree! = |ctx, it| {
+		drop!(it, wt(ctx, it))
+		_ = git!(it.repo, ["branch", "-D", branch(it)])
+		{}
+	}
+
+	## Put the worktree back to its commit: tracked files restored and
+	## untracked ones removed (ignored ones, such as build caches, stay).
+	clean! : Ctx, Pipeline.Item => Try({}, [WorkFailed(Str)])
+	clean! = |ctx, it| {
+		git_link_ok!(ctx, it)?
+		_ = git!(wt(ctx, it), ["checkout", "--", "."])?
+		_ = git!(wt(ctx, it), ["clean", "-fdq"])?
+		Ok({})
 	}
 
 	## A scratch checkout of the base commit, for an agent whose changes to
@@ -334,6 +354,13 @@ Work := [].{
 		tampered = install_checks!(ctx, it, tree, missing)?
 		out = run!({ ..Cmd.new("bash", [".checks/check.sh"]), cwd: tree, sandbox: True, timeout_s: ctx.checks_timeout_s })?
 		Ok({ passed: out.code == 0, output: "${out.stdout}${out.stderr}\n[exit ${out.code.to_str()}]\n", tampered })
+	}
+
+	## Run the project's quality gate in `tree`, sandboxed like the checks.
+	run_gate! : Ctx, Str => Try({ passed : Bool, output : Str }, [WorkFailed(Str)])
+	run_gate! = |ctx, tree| {
+		out = run!({ ..Cmd.new("bash", ["-c", ctx.gate]), cwd: tree, sandbox: True, timeout_s: ctx.checks_timeout_s })?
+		Ok({ passed: out.code == 0, output: "$ ${ctx.gate}\n${out.stdout}${out.stderr}\n[exit ${out.code.to_str()}]\n" })
 	}
 
 	# ---- agents ----------------------------------------------------------

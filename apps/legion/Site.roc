@@ -4,6 +4,7 @@ import pf.File
 import pf.JsonValue
 import pf.Stderr
 import pf.Viewer
+import Gate
 import Journal
 import Legion
 import Pages
@@ -186,6 +187,22 @@ Site := [].{
 					}
 					_ => Err("not a decision: ${choice}")
 				}
+			["gate", n, signal] =>
+				match load!(home) {
+					Ok(model) =>
+						match Pages.projects(model).find_first(|p| p.n.to_str() == n) {
+							Ok(p) => {
+								cmd = signals.text_of(signal).trim()
+								match record!(home, [Gated({ repo: p.repo, cmd })]) {
+									Ok({}) => Ok(if cmd == "" "${p.name} has no quality gate now." else "${p.name}'s quality gate is now ${cmd}.")
+									Err(Refused(why)) => Err(why)
+									Err(SiteFailed(msg)) => Err(msg)
+								}
+							}
+							Err(_) => Err("no project ${n}")
+						}
+					Err(SiteFailed(msg)) => Err(msg)
+				}
 			["profile", "save", name, i] =>
 				edit_profiles!(home, |ps| {
 					old =
@@ -303,8 +320,14 @@ Site := [].{
 			Err("A new item needs a repository and a request.")
 		} else {
 			match Cmd.exec!({ ..Cmd.new("git", ["rev-parse", "--show-toplevel"]), cwd: repo }) {
-				Ok(top) =>
-					match record_with!(home, |model| [Created({ id: Legion.next_id(model), repo: top.trim(), request, workflow })]) {
+				Ok(out) => {
+					top = out.trim()
+					found = Gate.detect!(top)
+					batch = |model| {
+						created = Created({ id: Legion.next_id(model), repo: top, request, workflow })
+						if Legion.gate(model, top).is_err() [created, Gated({ repo: top, cmd: found.cmd })] else [created]
+					}
+					match record_with!(home, batch) {
 						Ok(after) =>
 							match after.items.last() {
 								Ok(it) => Ok({ message: "#${it.id} started.", go: "/items/${it.id}" })
@@ -313,6 +336,7 @@ Site := [].{
 						Err(Refused(why)) => Err(why)
 						Err(SiteFailed(msg)) => Err(msg)
 					}
+				}
 				Err(_) => Err("${repo} is not a git repository (paths are from where legion runs).")
 			}
 		}
@@ -353,6 +377,13 @@ Site := [].{
 				Ok(t) if t.trigger == "invalid" and from_checks(it, t.from) => read!("spec/problems.md")
 				_ => ""
 			}
+		# The latest gate run's; a failed preflight journals none, but its
+		# output is there.
+		gate_round =
+			match Pipeline.latest_checks(it, True) {
+				Ok(c) => c.round
+				Err(_) => 0
+			}
 		{
 			summary: md!(read!("spec/summary.md")),
 			spec: md!(read!("spec/SPEC.md")),
@@ -364,6 +395,8 @@ Site := [].{
 			verdict: said(read!("logs/verifier-${round}.json"), md!(verdict(read!("logs/verifier-${round}.md")))),
 			review: said(read!("logs/reviewer-${round}.json"), md!(verdict(read!("logs/reviewer-${round}.md")))),
 			check_output: tail(read!("logs/checks-${round}.txt"), 150),
+			gate_output: tail(read!("logs/gate-${gate_round.to_str()}.txt"), 150),
+			gate_round,
 			diff: read!("review/diff-${round}.patch"),
 		}
 	}

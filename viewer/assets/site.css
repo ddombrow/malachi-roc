@@ -279,3 +279,6 @@ button.small { min-height: 0; }
 input[type=checkbox], input[type=radio] { width: 18px; height: 18px; margin: 0; accent-color: var(--accent); cursor: pointer; flex: none; }
 .used-in .hint { margin: 0; }
 .s-paused { color: var(--warn); }
+.gate .hint { margin: 0 0 10px; }
+.gate-row { display: flex; gap: 8px; align-items: center; }
+.gate-row input { flex: 1 1 auto; margin: 0; min-width: 0; }

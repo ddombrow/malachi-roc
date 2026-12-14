@@ -14,6 +14,9 @@ Journal := [].{
 		Defined({ name : Str, dot : Str }),
 		## An item, and the workflow it follows (its latest version).
 		Created({ id : Str, repo : Str, request : Str, workflow : Str }),
+		## A project's quality gate (`Gate`), by its repository: the command
+		## legion runs on each round's work, or "" for none.
+		Gated({ repo : Str, cmd : Str }),
 		Based({ id : Str, base : Str }),
 		Noted({ id : Str, feedback : Str }),
 		## An outcome of the item's step, or `fail`.
@@ -40,6 +43,7 @@ Journal := [].{
 			match entry {
 				Defined(e) => ["workflow", e.name, e.dot]
 				Created(e) => ["created", e.id, e.repo, e.request, e.workflow]
+				Gated(e) => ["gate", e.repo, e.cmd]
 				Based(e) => ["based", e.id, e.base]
 				Noted(e) => ["noted", e.id, e.feedback]
 				Fired(e) => ["fired", e.id, e.trigger, e.note]
@@ -65,6 +69,7 @@ Journal := [].{
 			# Items from before workflows follow the built-in `build`.
 			["created", id, repo, request] => Ok(Created({ id, repo, request, workflow: "build" }))
 			["created", id, repo, request, workflow] => Ok(Created({ id, repo, request, workflow }))
+			["gate", repo, cmd] => Ok(Gated({ repo, cmd }))
 			["based", id, base] => Ok(Based({ id, base }))
 			["noted", id, feedback] => Ok(Noted({ id, feedback }))
 			["fired", id, trigger, note] => Ok(Fired({ id, trigger: Pipeline.legacy_outcome(trigger), note }))
@@ -157,6 +162,8 @@ expect {
 		Paused({ id: "1", until_ms: 1797200000000 }),
 		Defined({ name: "quick", dot: "digraph quick {\n  a [kind=build];\n}" }),
 		Created({ id: "1", repo: "/src/x", request: "Fix\tthe \\t bug\nin two lines\\", workflow: "build" }),
+		Gated({ repo: "/src/x", cmd: "go vet ./... && go test ./..." }),
+		Gated({ repo: "/src/x", cmd: "" }),
 		Based({ id: "1", base: "abc123" }),
 		Noted({ id: "1", feedback: "" }),
 		Fired({ id: "1", trigger: "checks_defective", note: "" }),

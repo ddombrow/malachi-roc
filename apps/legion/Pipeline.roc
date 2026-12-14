@@ -261,6 +261,11 @@ Pipeline := [].{
 					}
 				Err(_) => { $problems = $problems.append("acceptance checks fail") }
 			}
+			# Only this round's: a project whose gate was removed has none.
+			match latest_checks(it, True) {
+				Ok(g) if g.round == it.round and !g.passed => { $problems = $problems.append("the quality gate fails") }
+				_ => {}
+			}
 		}
 		for n in nodes {
 			if n.kind == Verify {
@@ -599,6 +604,30 @@ expect {
 		ok3 = !Pipeline.paused(retried) and retried.retry_at == 0 and Pipeline.next(retried) == Step("build")
 		ok4 = Pipeline.pause(building, 5_000).is_err() # nothing failed
 		Ok(ok1 and ok2 and ok3 and ok4)
+	}
+	go(Pipeline.new("a", "x", Workflow.build)) == Ok(True)
+}
+
+# A failing quality gate keeps a round from being ready; one from an
+# earlier round does not count.
+expect {
+	go = |start| {
+		waiting = Pipeline.walk(start, [
+			("ready", "checks", 0),
+			("ready", "spec_review", 0),
+			("approve", "build", 1),
+			("built", "verify", 1),
+			("passed", "review", 1),
+			("passed", "result_review", 1),
+		])?
+		passed = {
+			..waiting,
+			checks: [{ gate: False, round: 1, passed: True, tampered: False }],
+			verdicts: [{ node: "verify", round: 1, pass: True }, { node: "review", round: 1, pass: True }],
+		}
+		gate_fails = { ..passed, checks: passed.checks.append({ gate: True, round: 1, passed: False, tampered: False }) }
+		old_gate = { ..passed, checks: passed.checks.append({ gate: True, round: 0, passed: False, tampered: False }) }
+		Ok(Pipeline.readiness(gate_fails) == ["the quality gate fails"] and Pipeline.readiness(old_gate) == [])
 	}
 	go(Pipeline.new("a", "x", Workflow.build)) == Ok(True)
 }

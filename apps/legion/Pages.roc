@@ -48,11 +48,15 @@ Pages := [].{
 		verdict : Said,
 		review : Said,
 		check_output : Str,
+		## The latest quality gate run's output, and its round (0: the base
+		## commit, before any agent).
+		gate_output : Str,
+		gate_round : U64,
 		diff : Str,
 	}
 
 	no_files : Files
-	no_files = { summary: "", spec: "", brief: "", checks: "", problems: "", baseline: "", tests_only: False, verdict: Nothing, review: Nothing, check_output: "", diff: "" }
+	no_files = { summary: "", spec: "", brief: "", checks: "", problems: "", baseline: "", tests_only: False, verdict: Nothing, review: Nothing, check_output: "", gate_output: "", gate_round: 0, diff: "" }
 
 	## The page title: legion's, with how many items wait for you.
 	title : Legion.Model -> Str
@@ -158,7 +162,24 @@ Pages := [].{
 			flow_picker(model),
 			request_box(request, post, D.blank(request)),
 		])
-		frame(model, Some(p), "", doing, H.many([form, waiting_you(model, p.items)]))
+		frame(model, Some(p), "", doing, H.many([form, gate_form(model, p), waiting_you(model, p.items)]))
+	}
+
+	## The project's quality gate, to change (`Site` saves it as `Gated`).
+	gate_form : Legion.Model, Project -> H.Html
+	gate_form = |model, p| {
+		sig = D.signal("gate${p.n.to_str()}")
+		current = Legion.gate(model, p.repo) ?? ""
+		H.section([H.class("workorder gate"), D.init(sig, JsonValue.quote(current))], [
+			H.h2([], [H.text("Quality gate")]),
+			H.p([H.class("hint")], [
+				H.text("The repository's own check, such as its CI command. legion runs it on the base commit before a work order's first agent (a failing repository gets no agents), then on each round's work beside the acceptance checks; work does not pass while it fails. It runs sandboxed, with no network. Empty for none."),
+			]),
+			H.div([H.class("gate-row")], [
+				H.input([H.class("mono"), D.bind(sig), H.placeholder("none, such as just test")]),
+				H.button([H.class("primary"), D.on_click(D.post(["act", "gate", p.n.to_str(), sig.name]))], [H.text("Save")]),
+			]),
+		])
 	}
 
 	## A work order in a repository legion has no items for yet.
@@ -245,6 +266,8 @@ Pages := [].{
 				Ok(c) if files.check_output != "" => checks_box("checks", "round ${c.round.to_str()}", c.passed, c.tampered, files.check_output)
 				_ => H.none
 			}
+		gate_label = if files.gate_round == 0 "base commit" else "round ${files.gate_round.to_str()}"
+		gate = H.when(files.gate_output != "", checks_box("quality gate", gate_label, baseline_passed(files.gate_output), False, files.gate_output))
 		baseline = H.when(files.baseline != "" and (at_spec or Pipeline.kind(it) == WriteChecks), checks_box("checks", "baseline", baseline_passed(files.baseline), False, files.baseline))
 		diff = H.when(files.diff != "", folded("diff", at_result, H.text("diff (round ${it.round.to_str()})"), [diff_html(files.diff)]))
 		spec = H.when(files.spec != "", folded("spec", at_spec, H.text("spec"), [
@@ -264,6 +287,7 @@ Pages := [].{
 			verdict_box("Verifier", files.verdict),
 			verdict_box("Final review", files.review),
 			checks,
+			gate,
 			baseline,
 			diff,
 			spec,

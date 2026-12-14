@@ -23,7 +23,10 @@ Steps := [].{
 			}
 		ctx = { ..given, profiles, node: Pipeline.here(it) }
 		made = Work.ensure_worktree!(ctx, it)?
-		based = if made.made [Based({ id: it.id, base: made.base })] else []
+		# Before the first agent: the work starts only from a repository that
+		# passes its own gate, or every round would fail it for nothing.
+		preflight = if made.made preflight!(ctx, it)? else []
+		based = if made.made [Based({ id: it.id, base: made.base })].concat(preflight) else []
 		item = { ..it, base: made.base }
 		rest =
 			match Pipeline.kind(item) {
@@ -36,6 +39,28 @@ Steps := [].{
 			}
 		Ok(based.concat(rest))
 	}
+
+	## The quality gate on the base commit, in the new worktree. When it
+	## fails, the worktree and branch go, so a retry starts from the
+	## repository's HEAD then, with whatever fixed it.
+	preflight! : Work.Ctx, Pipeline.Item => Try(List(Journal.Entry), [WorkFailed(Str)])
+	preflight! = |ctx, it|
+		if ctx.gate == "" {
+			Ok([])
+		} else {
+			tree = Work.wt(ctx, it)
+			g = Work.run_gate!(ctx, tree)?
+			log = "${Work.logs_dir(ctx, it)}/gate-0.txt"
+			Work.write!(log, g.output)?
+			if g.passed {
+				# Leave the tree as the commit has it (ignored build output stays).
+				Work.clean!(ctx, it)?
+				Ok([Checked({ id: it.id, gate: True, round: 0, passed: True, tampered: False })])
+			} else {
+				Work.unmake_worktree!(ctx, it)
+				Err(WorkFailed("the repository fails its own quality gate (`${ctx.gate}`) before any agent ran, so legion did not start. Fix the repository, or change the gate (legion gate ${it.repo} CMD|none), then retry. Output: ${log}"))
+			}
+		}
 
 	## The commit an accepted result asked for, on the item's branch.
 	commit! : Work.Ctx, Pipeline.Item, { override : Bool, reason : Str } => Try(List(Journal.Entry), [WorkFailed(Str)])
@@ -245,6 +270,18 @@ Steps := [].{
 		Work.write!("${Work.logs_dir(ctx, it)}/checks-${round}.txt", checks.output)?
 		Work.place!(tree, "${Work.logs_dir(ctx, it)}/checks-${round}.txt", ".legion/checks-${round}.txt")?
 		checked = Checked({ id: it.id, gate: False, round: it.round, passed: checks.passed, tampered: !checks.tampered.is_empty() })
+		# The repository's own gate, after the checks (whose files are now the
+		# approved ones). With none, it passes and says nothing.
+		gate =
+			if ctx.gate == "" {
+				{ passed: True, entries: [], said: "", feedback: "" }
+			} else {
+				g = Work.run_gate!(ctx, tree)?
+				Work.write!("${Work.logs_dir(ctx, it)}/gate-${round}.txt", g.output)?
+				Work.place!(tree, "${Work.logs_dir(ctx, it)}/gate-${round}.txt", ".legion/gate-${round}.txt")?
+				line = "The repository's quality gate (`${ctx.gate}`) ${if g.passed "passed" else "failed"}; output: .legion/gate-${round}.txt"
+				{ passed: g.passed, entries: [Checked({ id: it.id, gate: True, round: it.round, passed: g.passed, tampered: False })], said: "\n${line}", feedback: "${line}\n" }
+			}
 
 		diff = Work.diff!(ctx, it)?
 		Work.write!("${Work.dir(ctx, it)}/review/diff-${round}.patch", diff)?
@@ -252,7 +289,7 @@ Steps := [].{
 		Work.share_spec!(ctx, it, tree)?
 
 		tampered = if checks.tampered.is_empty() "" else "\n\nThe builder changed or deleted these check files (legion restored them): ${Str.join_with(checks.tampered, ", ")}"
-		task = "Spec: .legion/SPEC.md\nDiff against the base commit: .legion/diff-${round}.patch\nAcceptance checks ${pass_fail(checks.passed)}; output: .legion/checks-${round}.txt${tampered}"
+		task = "Spec: .legion/SPEC.md\nDiff against the base commit: .legion/diff-${round}.patch\nAcceptance checks ${pass_fail(checks.passed)}; output: .legion/checks-${round}.txt${gate.said}${tampered}"
 		# In plan mode: it cannot change the work it judges.
 		got = Work.ask_for!(ctx, "verifier", tree, task, Answers.verifier_answer)?
 		v = Answers.verdict(got.answer)
@@ -261,7 +298,7 @@ Steps := [].{
 		Work.write!("${Work.logs_dir(ctx, it)}/verifier-${round}.json", answer_json(got.answer))?
 		ran = Ran({ id: it.id, role: "verifier", round: it.round, ok: True, spent: got.spent })
 		judged = Judged({ id: it.id, node: it.state, round: it.round, pass: v.pass })
-		head = [ran, checked, judged]
+		head = [ran, checked].concat(gate.entries).append(judged)
 
 		if v.checks_defective {
 			# Broken checks are their writer's to fix; more builder rounds
@@ -273,7 +310,7 @@ Steps := [].{
 					""
 				}
 			Ok(head.concat([Noted({ id: it.id, feedback }), Fired({ id: it.id, trigger: "checks_defective", note: v.summary })]))
-		} else if checks.passed and checks.tampered.is_empty() and v.pass {
+		} else if checks.passed and checks.tampered.is_empty() and gate.passed and v.pass {
 			Ok(head.append(Fired({ id: it.id, trigger: "passed", note: "" })))
 		} else if !leads_to_kind(it, "failed", Build) {
 			Ok(head.append(Fired({ id: it.id, trigger: "failed", note: v.summary })))
@@ -281,7 +318,7 @@ Steps := [].{
 			# Another round, on its own: the human is asked only once the
 			# work passes or the rounds run out.
 			you_tampered = if checks.tampered.is_empty() "" else "You changed check files, which is not allowed: ${Str.join_with(checks.tampered, ", ")}\n"
-			feedback = "The previous round did not pass verification.\n\nAcceptance checks: ${pass_fail(checks.passed)} (output: .legion/checks-${round}.txt)\n${you_tampered}\nThe verifier's verdict:\n\n${said}"
+			feedback = "The previous round did not pass verification.\n\nAcceptance checks: ${pass_fail(checks.passed)} (output: .legion/checks-${round}.txt)\n${gate.feedback}${you_tampered}\nThe verifier's verdict:\n\n${said}"
 			Ok(head.concat([Noted({ id: it.id, feedback }), Fired({ id: it.id, trigger: "failed", note: v.summary })]))
 		}
 	}
