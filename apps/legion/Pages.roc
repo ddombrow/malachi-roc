@@ -138,7 +138,7 @@ Pages := [].{
 		}
 
 	waiting_label : Pipeline.Item -> Str
-	waiting_label = |it| if Pipeline.failed(it) "failed" else if Pipeline.reviewing(it) == OnSpec "spec" else "result"
+	waiting_label = |it| if Pipeline.paused(it) "paused" else if Pipeline.failed(it) "failed" else if Pipeline.reviewing(it) == OnSpec "spec" else "result"
 
 	## A link to an item waiting for you, labelled with what it waits for.
 	waiting_link : Pipeline.Item -> H.Html
@@ -334,6 +334,14 @@ Pages := [].{
 			H.section([H.class("checkpoint")], [
 				H.h2([], [H.text("Committing")]),
 				H.p([], [H.text("Accepted; legion is committing the work to "), H.code([], [H.text("legion/${it.id}")]), H.text(".")]),
+			])
+		} else if Pipeline.paused(it) {
+			wrap([
+				H.h2([], [H.text("${step_name(it)} paused: usage limit")]),
+				H.p([], [H.text("legion retries it on its own at "), local_time(it.retry_at), H.text(", when the limit should have reset.")]),
+				H.pre([H.class("err")], [H.text(it.error)]),
+				box("Optional note for the agent on retry"),
+				H.div([H.class("actions")], [act("revise", [], "Retry now"), act("reject", [H.class("danger")], "Abandon")]),
 			])
 		} else if Pipeline.failed(it) {
 			in_round = if it.round > 0 " in round ${it.round.to_str()}" else ""
@@ -953,11 +961,21 @@ Pages := [].{
 
 	# ---- pieces ------------------------------------------------------------
 
+	## A moment, in the reader's time zone (their browser's), as UTC until
+	## the page's script runs.
+	local_time : U64 -> H.Html
+	local_time = |ms| {
+		day_s = (ms // 1000) % 86400
+		two = |n| if n < 10 "0${n.to_str()}" else n.to_str()
+		utc = "${two(day_s // 3600)}:${two((day_s % 3600) // 60)} UTC"
+		H.time([H.attr("data-text", "new Date(${ms.to_str()}).toLocaleString([], { weekday: 'short', hour: '2-digit', minute: '2-digit' })")], [H.text(utc)])
+	}
+
 	pills : Pipeline.Item -> H.Html
 	pills = |it|
 		H.many([
 			state_pill(it, Workflow.title(Pipeline.here(it))),
-			H.when(Pipeline.failed(it), H.many([H.text(" "), H.span([H.class("state s-failed")], [H.text("failed")])])),
+			H.when(Pipeline.failed(it), H.many([H.text(" "), if Pipeline.paused(it) H.span([H.class("state s-paused")], [H.text("paused")]) else H.span([H.class("state s-failed")], [H.text("failed")])])),
 		])
 
 	state_pill : Pipeline.Item, Str -> H.Html
@@ -965,7 +983,9 @@ Pages := [].{
 
 	state_class : Pipeline.Item -> Str
 	state_class = |it|
-		if Pipeline.failed(it) {
+		if Pipeline.paused(it) {
+			"paused"
+		} else if Pipeline.failed(it) {
 			"failed"
 		} else {
 			match Pipeline.kind(it) {
@@ -995,6 +1015,8 @@ Pages := [].{
 	state_help = |model, it|
 		if committing(model, it) {
 			"Accepted; committing."
+		} else if Pipeline.paused(it) {
+			"Paused by a usage limit; legion retries the step on its own when it resets."
 		} else if Pipeline.failed(it) {
 			"This step failed; retry it or abandon the item."
 		} else {
@@ -1192,4 +1214,15 @@ expect {
 	and h.rest.cost == "default: none"
 	and bare.rest.model == "default: malachi's default model"
 	and bare.rest.thinking == "default: per role"
+}
+
+# A paused step says when it retries (in the reader's time zone, UTC until
+# the page's script runs), and can be retried now or abandoned.
+expect {
+	paused = { ..Pipeline.new("1", "Fix it", Workflow.build), error: "HTTP 429: usage limit reached (resets in 1h)", retry_at: 1_797_210_000_000 }
+	html = H.render(Pages.local_time(paused.retry_at))
+	Pipeline.paused(paused)
+	and html.contains("01:00 UTC")
+	and html.contains("new Date(1797210000000)")
+	and Pages.waiting_label(paused) == "paused"
 }

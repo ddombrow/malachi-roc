@@ -58,6 +58,9 @@ Pipeline := [].{
 		round : U64,
 		## Set when the step in `state` failed; retrying clears it.
 		error : Str,
+		## When a failed step retries on its own (ms since the epoch; 0:
+		## only when someone says): a usage limit's reset. Any move clears it.
+		retry_at : U64,
 		## Waiting for the next agent run.
 		feedback : Str,
 		runs : List(Run),
@@ -86,6 +89,7 @@ Pipeline := [].{
 		state: Workflow.start(flow),
 		round: 0,
 		error: "",
+		retry_at: 0,
 		feedback: "",
 		runs: [],
 		checks: [],
@@ -119,6 +123,23 @@ Pipeline := [].{
 
 	failed : Item -> Bool
 	failed = |it| it.error != ""
+
+	## A failed step waiting out a usage limit, to retry on its own.
+	paused : Item -> Bool
+	paused = |it| failed(it) and it.retry_at > 0
+
+	## Whether a paused step's wait is over at `now_ms`.
+	retry_due : Item, U64 -> Bool
+	retry_due = |it, now_ms| paused(it) and now_ms >= it.retry_at
+
+	## Retry the failed step on its own at `at_ms`.
+	pause : Item, U64 -> Try(Item, [Refused(Str)])
+	pause = |it, at_ms|
+		if failed(it) {
+			Ok({ ..it, retry_at: at_ms })
+		} else {
+			Err(Refused("item ${it.id} has not failed; there is nothing to retry"))
+		}
 
 	## The step to run, or why there is none.
 	next : Item -> Next
@@ -191,7 +212,7 @@ Pipeline := [].{
 	fire = |it, outcome, note| {
 		moved = |to, round, error| {
 			t = { from: it.state, to, trigger: outcome, round, note }
-			Ok({ ..it, state: to, round, error, transitions: it.transitions.append(t) })
+			Ok({ ..it, state: to, round, error, retry_at: 0, transitions: it.transitions.append(t) })
 		}
 		if failed(it) {
 			match outcome {
@@ -564,3 +585,20 @@ expect {
 }
 
 expect Pipeline.next(Pipeline.new("a", "x", Workflow.build)) == Step("spec")
+
+# A step that failed on a usage limit waits for its time, then retries on
+# its own; a retry or reject by hand before then clears the wait.
+expect {
+	go = |start| {
+		building = Pipeline.walk(start, [("ready", "checks", 0), ("ready", "spec_review", 0), ("approve", "build", 1)])?
+		limited = Pipeline.fire(building, "fail", "HTTP 429: usage limit reached (resets in 1h)")?
+		paused = Pipeline.pause(limited, 5_000)?
+		ok1 = Pipeline.paused(paused) and !Pipeline.retry_due(paused, 4_999) and Pipeline.retry_due(paused, 5_000)
+		ok2 = Pipeline.next(paused) == Stopped
+		retried = Pipeline.fire(paused, "retry", "the limit has reset")?
+		ok3 = !Pipeline.paused(retried) and retried.retry_at == 0 and Pipeline.next(retried) == Step("build")
+		ok4 = Pipeline.pause(building, 5_000).is_err() # nothing failed
+		Ok(ok1 and ok2 and ok3 and ok4)
+	}
+	go(Pipeline.new("a", "x", Workflow.build)) == Ok(True)
+}

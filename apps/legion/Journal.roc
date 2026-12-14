@@ -24,6 +24,9 @@ Journal := [].{
 		Checked({ id : Str, gate : Bool, round : U64, passed : Bool, tampered : Bool }),
 		## A verify or judge step's verdict, by the step's node.
 		Judged({ id : Str, node : Str, round : U64, pass : Bool }),
+		## The step failed on a usage or rate limit: retry it on its own once
+		## the clock passes `until_ms` (`Limits`).
+		Paused({ id : Str, until_ms : U64 }),
 		## The item is still at this version (`Pipeline.version`): written
 		## first in a batch whose entries were decided on that version (a
 		## step's results, a decision made on a page), so the batch is
@@ -47,6 +50,7 @@ Journal := [].{
 				# The second field is what journals before workflows had: whether
 				# it was the final review's.
 				Judged(e) => ["judged", e.id, bool(e.node != "verify"), e.round.to_str(), bool(e.pass), e.node]
+				Paused(e) => ["paused", e.id, e.until_ms.to_str()]
 				At(e) => ["at", e.id, e.version.to_str()]
 			}
 		Str.join_with(fields.map(escape), "\t")
@@ -80,6 +84,7 @@ Journal := [].{
 			["judged", id, final, round, pass] =>
 				Ok(Judged({ id, node: if flag(final)? "review" else "verify", round: num(round)?, pass: flag(pass)? }))
 			["judged", id, _, round, pass, node] => Ok(Judged({ id, node, round: num(round)?, pass: flag(pass)? }))
+			["paused", id, until] => Ok(Paused({ id, until_ms: num(until)? }))
 			["at", id, version] => Ok(At({ id, version: num(version)? }))
 			_ => bad
 		}
@@ -149,6 +154,7 @@ expect {
 	entries : List(Journal.Entry)
 	entries = [
 		At({ id: "1", version: 7 }),
+		Paused({ id: "1", until_ms: 1797200000000 }),
 		Defined({ name: "quick", dot: "digraph quick {\n  a [kind=build];\n}" }),
 		Created({ id: "1", repo: "/src/x", request: "Fix\tthe \\t bug\nin two lines\\", workflow: "build" }),
 		Based({ id: "1", base: "abc123" }),

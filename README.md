@@ -199,7 +199,8 @@ Build apps with `roc build --opt=size` until Roc's specialization bug is fixed.
 stands in for malachi (its RPC agents and `-exec`), playing each role from
 a script, and `tools/fake-malachi/tests/legion.rs` drives scripted work
 orders on throwaway repositories through legion's CLI: the happy path,
-checks revised mid-build, a builder tampering with a check. Each takes
+checks revised mid-build, a builder tampering with a check, a usage
+limit pausing a step. Each takes
 about a third of a second. A new scenario is a script of steps per role
 (files to write, a command to run, a reply, an answer, a failure); see the
 fake's doc comment.
@@ -249,6 +250,16 @@ A decision made on the page is recorded within a second, and the driver
 acts on it after the step in progress (while legion runs the checks or
 git, the pages wait too).
 
+A step that fails on a provider's usage or rate limit is **paused**, not
+left failed: legion reads when the limit resets from the error ("resets in
+3h 53m", "retry in 30s"; 15 minutes when it does not say), and the driver
+retries the step on its own then. Until then the item's page says when, in
+your time zone, with **Retry now** and **Abandon**; `legion decide ID revise`
+retries it from a terminal. An exhausted balance (a 402, "insufficient
+balance") stays an ordinary failure, since waiting does not refill it.
+`Limits.roc` reads the errors; malachi classifies them too, but its RPC
+does not pass the kind on.
+
 How it is built:
 
 - `Pipeline.roc`: legion's state machine (`internal/pipeline/fsm.go`) and
@@ -289,6 +300,8 @@ How it is built:
   one, to try a prompt without rebuilding.
 - `Workflow.roc`: workflows as DOT (below): parsing, checking, writing.
 - `Profiles.roc`: agent profiles, and which one each agent uses.
+- `Limits.roc`: usage and rate limits in a failed step's error, and how
+  long to wait them out.
 
 ### Workflows and agent profiles
 

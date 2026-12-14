@@ -272,3 +272,64 @@ fn tampering_is_caught() {
     let tree = w.home.join("items/1/wt/tests/greet_test.sh");
     assert!(std::fs::read_to_string(tree).unwrap().contains("hello world"));
 }
+
+/// How a provider's plan limit reads (OpenCode Go's weekly one, shortened).
+fn usage_limit(resets_in: &str) -> Value {
+    json!({ "fail": format!("HTTP 429: OpenCode Go usage limit reached (weekly, resets in {resets_in}). To keep going now, turn on Use balance.") })
+}
+
+/// A usage limit pauses the step instead of failing it for good: once the
+/// limit has reset, the next run retries it on its own.
+#[test]
+fn usage_limit_pauses_then_retries() {
+    let w = World::new("limit", json!({
+        "scout": [scout()],
+        "spec": [spec()],
+        "checker": [usage_limit("1s"), checker("hello world")],
+    }));
+    w.start(REQUEST);
+    let shown = w.show();
+    assert!(shown.contains("paused by a usage limit, retrying on its own in"), "{shown}");
+    // Not before its time: a run now does nothing.
+    w.run();
+    assert!(w.show().contains("paused by a usage limit"), "{}", w.show());
+    assert!(w.calls().iter().filter(|c| c["role"] == "checker").count() == 1);
+
+    std::thread::sleep(std::time::Duration::from_millis(1200));
+    w.run();
+    let shown = w.show();
+    assert!(shown.contains("checks --retry--> checks, round 0  (its usage limit should have reset)"), "{shown}");
+    assert!(shown.contains("spec_review (build), round 0: waiting for a human"), "{shown}");
+}
+
+/// Retrying by hand while paused works at once, and the pause is over: the
+/// step is not retried a second time when the limit's time comes.
+#[test]
+fn paused_step_can_be_retried_now() {
+    let w = World::new("retry-now", json!({
+        "scout": [scout()],
+        "spec": [spec()],
+        "checker": [usage_limit("3h 53m"), checker("hello world")],
+    }));
+    w.start(REQUEST);
+    assert!(w.show().contains("retrying on its own in 3h 53m") || w.show().contains("retrying on its own in 3h 54m"), "{}", w.show());
+    w.legion(&["decide", "1", "revise", "the balance is on now"]);
+    w.run();
+    let shown = w.show();
+    assert!(shown.contains("spec_review (build), round 0: waiting for a human"), "{shown}");
+    assert!(!shown.contains("paused"), "{shown}");
+}
+
+/// An exhausted balance does not come back with time: a plain failure.
+#[test]
+fn spent_balance_is_a_failure() {
+    let w = World::new("balance", json!({
+        "scout": [scout()],
+        "spec": [spec()],
+        "checker": [{ "fail": "HTTP 402: insufficient balance" }],
+    }));
+    w.start(REQUEST);
+    let shown = w.show();
+    assert!(shown.contains("failed: the checker: HTTP 402: insufficient balance; retry (decide revise) or reject"), "{shown}");
+    assert!(!shown.contains("paused"), "{shown}");
+}

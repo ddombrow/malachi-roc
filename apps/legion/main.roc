@@ -9,6 +9,7 @@ import pf.Viewer
 import Journal
 import Legion
 import Pipeline
+import Limits
 import Profiles
 import Site
 import Steps
@@ -186,41 +187,60 @@ drive! = |home, flags| {
 					}
 				}
 			}
-			Err(_) =>
-				match model.items.find_first(|it| Pipeline.next(it) == Step(it.state)) {
+			Err(_) => {
+				now_ms = Clock.now_ms!({})
+				match model.items.find_first(|it| Pipeline.retry_due(it, now_ms)) {
+					# A step paused by a usage limit whose time is up.
 					Ok(it) => {
-						Stdout.line!("#${it.id}: ${it.state}, round ${it.round.to_str()}")?
-						doing = { id: it.id, what: Workflow.title(Pipeline.here(it)), agent: "" }
-						if serving Site.tick!(home, model_name, doing) else {}
-						# The step's results are journaled only if the item is still
-						# where the step started.
-						match Steps.step!({ ..ctx, doing }, it) {
-							Ok(entries) => record!(home, [at(it)].concat(entries))?
-							Err(WorkFailed(msg)) => {
-								Stderr.line!("#${it.id}: failed: ${msg}")?
-								record!(home, [at(it), Fired({ id: it.id, trigger: "fail", note: msg })])?
-							}
-						}
-						if serving Site.tick!(home, model_name, idle) else {}
-						after = load!(home)?
-						match Legion.find(after, it.id) {
-							Ok(now) => Stdout.line!(summary(after, now))?
-							Err(_) => {}
-						}
+						Stdout.line!("#${it.id}: retrying ${it.state}: its usage limit should have reset")?
+						record!(home, [at(it), Fired({ id: it.id, trigger: "retry", note: "its usage limit should have reset" })])?
 					}
 					Err(_) =>
-						if once {
-							$going = False
-						} else if serving {
-							# Pages answer within half a second while idle.
-							for _ in [1, 2, 3, 4] {
-								Site.tick!(home, model_name, idle)
-								Clock.sleep_ms!(500)
+						match model.items.find_first(|it| Pipeline.next(it) == Step(it.state)) {
+							Ok(it) => {
+								Stdout.line!("#${it.id}: ${it.state}, round ${it.round.to_str()}")?
+								doing = { id: it.id, what: Workflow.title(Pipeline.here(it)), agent: "" }
+								if serving Site.tick!(home, model_name, doing) else {}
+								# The step's results are journaled only if the item is still
+								# where the step started.
+								match Steps.step!({ ..ctx, doing }, it) {
+									Ok(entries) => record!(home, [at(it)].concat(entries))?
+									Err(WorkFailed(msg)) => {
+										failed = [at(it), Fired({ id: it.id, trigger: "fail", note: msg })]
+										match Limits.wait_s(msg) {
+											Ok(wait) => {
+												Stderr.line!("#${it.id}: hit a usage limit; retrying on its own in ${Limits.describe(wait)}: ${msg}")?
+												record!(home, failed.append(Paused({ id: it.id, until_ms: Clock.now_ms!({}) + wait * 1000 })))?
+											}
+											Err(NotALimit) => {
+												Stderr.line!("#${it.id}: failed: ${msg}")?
+												record!(home, failed)?
+											}
+										}
+									}
+								}
+								if serving Site.tick!(home, model_name, idle) else {}
+								after = load!(home)?
+								match Legion.find(after, it.id) {
+									Ok(now) => Stdout.line!(summary(after, now, Clock.now_ms!({})))?
+									Err(_) => {}
+								}
 							}
-						} else {
-							Clock.sleep_ms!(2000)
+							Err(_) =>
+								if once {
+									$going = False
+								} else if serving {
+									# Pages answer within half a second while idle.
+									for _ in [1, 2, 3, 4] {
+										Site.tick!(home, model_name, idle)
+										Clock.sleep_ms!(500)
+									}
+								} else {
+									Clock.sleep_ms!(2000)
+								}
 						}
 				}
+			}
 		}
 	}
 	show!(load!(home)?, "")
@@ -264,6 +284,7 @@ id_of = |entry|
 		Ran(e) => e.id
 		Checked(e) => e.id
 		Judged(e) => e.id
+		Paused(e) => e.id
 		At(e) => e.id
 	}
 
@@ -274,14 +295,14 @@ show! = |model, id|
 			Stdout.line!("no items")
 		} else {
 			for it in model.items {
-				Stdout.line!(summary(model, it))?
+				Stdout.line!(summary(model, it, Clock.now_ms!({})))?
 			}
 			Ok({})
 		}
 	} else {
 		match Legion.find(model, id) {
 			Ok(it) => {
-				Stdout.line!(summary(model, it))?
+				Stdout.line!(summary(model, it, Clock.now_ms!({})))?
 				Stdout.line!("  request: ${it.request}")?
 				for t in it.transitions {
 					note = if t.note == "" "" else "  (${t.note})"
@@ -300,8 +321,8 @@ show! = |model, id|
 		}
 	}
 
-summary : Legion.Model, Pipeline.Item -> Str
-summary = |model, it| {
+summary : Legion.Model, Pipeline.Item, U64 -> Str
+summary = |model, it, now_ms| {
 	next =
 		if model.commits.any(|c| c.id == it.id) {
 			"commit waiting"
@@ -309,7 +330,13 @@ summary = |model, it| {
 			match Pipeline.next(it) {
 				Step(s) => "next: run the ${s} step"
 				WaitForHuman => "waiting for a human"
-				Stopped => "failed: ${it.error}; retry (decide revise) or reject"
+				Stopped =>
+					if Pipeline.paused(it) {
+						left = if it.retry_at > now_ms Limits.describe((it.retry_at - now_ms) // 1000) else "0s"
+						"paused by a usage limit, retrying on its own in ${left} (or now: decide revise; or reject): ${it.error}"
+					} else {
+						"failed: ${it.error}; retry (decide revise) or reject"
+					}
 				Finished => "done"
 			}
 		}

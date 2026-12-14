@@ -106,6 +106,7 @@ Legion := [].{
 			Ran(e) => change(model, e.id, |it| Ok({ ..it, runs: it.runs.append({ role: e.role, round: e.round, ok: e.ok, spent: e.spent }) }))
 			Checked(e) => change(model, e.id, |it| Ok({ ..it, checks: it.checks.append({ gate: e.gate, round: e.round, passed: e.passed, tampered: e.tampered }) }))
 			Judged(e) => change(model, e.id, |it| Ok({ ..it, verdicts: it.verdicts.append({ node: e.node, round: e.round, pass: e.pass }) }))
+			Paused(e) => change(model, e.id, |it| Pipeline.pause(it, e.until_ms))
 		}
 
 	## Fold a journal. Lines that do not parse or apply are reported, not

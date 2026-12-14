@@ -83,6 +83,8 @@ Html := [Element(Str, List(Attr), List(Html)), Text(Str), Raw(Str), Many(List(Ht
 
 	datalist : List(Attr), List(Html) -> Html
 	datalist = |attrs, children| Element("datalist", attrs, children)
+	time : List(Attr), List(Html) -> Html
+	time = |attrs, children| Element("time", attrs, children)
 
 	h3 : List(Attr), List(Html) -> Html
 	h3 = |attrs, children| Element("h3", attrs, children)
