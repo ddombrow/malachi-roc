@@ -1,0 +1,22 @@
+[package]
+name = "malachi_roc_host"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "host"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+malachi_roc_viewer = { path = "viewer" }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "process", "io-util", "sync", "time", "macros", "signal", "fs", "net"] }
+
+[workspace]
+members = [".", "viewer"]
+
+[profile.release]
+lto = true
+strip = "debuginfo"
+panic = "abort"

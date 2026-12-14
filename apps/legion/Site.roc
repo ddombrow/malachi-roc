@@ -1,0 +1,413 @@
+import pf.Agent
+import pf.Cmd
+import pf.File
+import pf.JsonValue
+import pf.Stderr
+import pf.Viewer
+import Journal
+import Legion
+import Pages
+import Pipeline
+import Profiles
+import Workflow
+
+## The journal, and legion's pages in the viewer. `tick!` acts on what
+## people did on the pages (decisions, new items), recording it in the
+## journal as `legion decide` and `legion new` would, and publishes the
+## pages again from the journal. The driver calls it while it waits: between
+## steps, and every second while an agent works.
+Site := [].{
+
+	journal : Str -> Str
+	journal = |home| "${home}/journal"
+
+	## The model the journal rebuilds; its problems go to stderr.
+	load! : Str => Try(Legion.Model, [SiteFailed(Str)])
+	load! = |home| Ok(read_journal!(home)?.model)
+
+	## The model, and the journal's length where the next entries go.
+	read_journal! : Str => Try({ model : Legion.Model, length : U64 }, [SiteFailed(Str)])
+	read_journal! = |home| {
+		text =
+			match File.read!(journal(home)) {
+				Ok(t) => t
+				Err(Missing) => ""
+				Err(FileErr(msg)) => return Err(SiteFailed(msg))
+			}
+		replayed = Legion.replay(text)
+		for problem in replayed.problems {
+			_ = Stderr.line!("journal ${problem}")
+		}
+		Ok({ model: replayed.model, length: replayed.length })
+	}
+
+	## Journal a batch of entries, all or none: apply them to the model as
+	## the journal has it now and, if it accepts every one, append them in
+	## one write, provided nothing was appended since the read. When
+	## something was (another process: `legion decide`, a page, a worker),
+	## read again and try again, so the batch is judged against everything
+	## before it. Refused when the model refuses an entry: a human decided
+	## something meanwhile, say, or (with an `At` first) the item moved on.
+	record! : Str, List(Journal.Entry) => Try({}, [SiteFailed(Str), Refused(Str)])
+	record! = |home, entries| {
+		_ = record_with!(home, |_| entries)?
+		Ok({})
+	}
+
+	## `record!` for a batch that depends on the model (a new item's id):
+	## `batch` is asked again on each try. Returns the model after it.
+	record_with! : Str, (Legion.Model -> List(Journal.Entry)) => Try(Legion.Model, [SiteFailed(Str), Refused(Str)])
+	record_with! = |home, batch| {
+		var $tries = 0
+		while $tries < 20 {
+			$tries = $tries + 1
+			now = read_journal!(home)?
+			entries = batch(now.model)
+			after =
+				match Legion.apply_all(now.model, entries) {
+					Ok(m) => m
+					Err(Refused(why)) => return Err(Refused(why))
+				}
+			text = Str.join_with(entries.map(|e| "${Journal.encode(e)}\n"), "")
+			match File.append_at!(journal(home), now.length, text) {
+				Ok(_) => return Ok(after)
+				Err(Moved(_)) => {}
+				Err(FileErr(msg)) => return Err(SiteFailed(msg))
+			}
+		}
+		Err(SiteFailed("the journal kept changing; gave up recording"))
+	}
+
+	profiles_path : Str -> Str
+	profiles_path = |home| "${home}/profiles.json"
+
+	## The agent profiles (`profiles.json`), or the built-in `default` when
+	## there is no file.
+	profiles! : Str => Try(List(Profiles.Profile), [SiteFailed(Str)])
+	profiles! = |home|
+		match File.read!(profiles_path(home)) {
+			Ok(text) => Profiles.decode(text).map_err(|BadProfiles(why)| SiteFailed(why))
+			Err(Missing) => Ok(Profiles.builtin)
+			Err(FileErr(why)) => Err(SiteFailed("cannot read ${profiles_path(home)}: ${why}"))
+		}
+
+	save_profiles! : Str, List(Profiles.Profile) => Try({}, [SiteFailed(Str)])
+	save_profiles! = |home, profiles|
+		File.write!(profiles_path(home), Profiles.encode(profiles)).map_err(|_| SiteFailed("cannot write ${profiles_path(home)}"))
+
+	## Act on what people did on the pages, then publish them again.
+	## `fallback` is legion's `--model`, which profiles fall back to.
+	tick! : Str, Str, Pages.Doing => {}
+	tick! = |home, fallback, doing| {
+		_ = watch!(home, fallback, doing)
+		{}
+	}
+
+	## `tick!` while an agent works: whether someone asked, on the item's
+	## page, for it to stop.
+	watch! : Str, Str, Pages.Doing => Bool
+	watch! = |home, fallback, doing| {
+		var $stop = False
+		var $goes = []
+		for a in Viewer.actions!({}) {
+			signals =
+				match JsonValue.parse(a.signals) {
+					Ok(v) => v
+					Err(_) => JsonValue.parse("{}") ?? return $stop
+				}
+			match Str.split_on(a.action, "/") {
+				["stop", id] =>
+					if id == doing.id and doing.agent != "" {
+						$stop = True
+						Viewer.toast!("Stopping the ${doing.agent} of #${id}…", False)
+					} else {
+						Viewer.toast!("No agent of #${id} is working now.", True)
+					}
+				_ =>
+					match act!(home, a.action, signals) {
+						Ok(done) => {
+							Viewer.toast!(done.message, False)
+							if done.go != "" {
+								$goes = $goes.append((signals.text_of("tab"), done.go))
+							}
+						}
+						Err(why) => Viewer.toast!(why, True)
+					}
+			}
+		}
+		match publish!(home, fallback, doing) {
+			Ok({}) => {}
+			Err(SiteFailed(msg)) => {
+				_ = Stderr.line!("publishing legion's pages: ${msg}")
+				{}
+			}
+		}
+		for (tab, path) in $goes {
+			Viewer.go!(tab, path)
+		}
+		$stop
+	}
+
+	## One action: what to tell the person and the page to send them to
+	## ("" to stay), or why it was refused. Starting a work order goes to
+	## its page.
+	act! : Str, Str, JsonValue => Try({ message : Str, go : Str }, Str)
+	act! = |home, action, signals|
+		match Str.split_on(action, "/") {
+			["new", signal] => start!(home, signals.text_of("newrepo").trim(), signals.text_of(signal).trim(), flow_of(signals))
+			["newin", n, signal] =>
+				match load!(home) {
+					Ok(model) =>
+						match Pages.projects(model).find_first(|p| p.n.to_str() == n) {
+							Ok(p) => start!(home, p.repo, signals.text_of(signal).trim(), flow_of(signals))
+							Err(_) => Err("no project ${n}")
+						}
+					Err(SiteFailed(msg)) => Err(msg)
+				}
+			_ => change!(home, action, signals).map_ok(|message| { message, go: "" })
+		}
+
+	## The actions that leave people where they are.
+	change! : Str, Str, JsonValue => Try(Str, Str)
+	change! = |home, action, signals|
+		match Str.split_on(action, "/") {
+			["decide", id, choice, version, signal] =>
+				match (Journal.choice_of(choice), U64.from_str(version)) {
+					(Ok(c), Ok(v)) => {
+						# The page's version of the item: a decision made on a page
+						# that has since moved on (another tab, another person) is
+						# refused rather than applied to whatever the item is now.
+						entries = [At({ id, version: v }), Decided({ id, choice: c, reason: signals.text_of(signal).trim() })]
+						match record!(home, entries) {
+							Ok({}) => Ok("#${id}: ${choice} recorded.")
+							Err(Refused(why)) => Err("#${id}: ${why}")
+							Err(SiteFailed(msg)) => Err(msg)
+						}
+					}
+					_ => Err("not a decision: ${choice}")
+				}
+			["profile", "save", name, i] =>
+				edit_profiles!(home, |ps| {
+					old =
+						match ps.find_first(|p| p.name == name) {
+							Ok(p) => p
+							Err(_) => return Err("there is no profile ${name}")
+						}
+					sig = |field| "prof${i}${field}"
+					num = |field, what| {
+						t = Profiles.number_text(signals.field(sig(field)))
+						if t == "" Ok(0) else U64.from_str(t).map_err(|_| "${what} is a whole number, or empty")
+					}
+					cost_text = Profiles.number_text(signals.field(sig("cost")))
+					cost = if cost_text == "" Ok(0.0) else F64.from_str(cost_text).map_err(|_| "the cost cap is a number of dollars, or empty")
+					edited = {
+						..old,
+						note: signals.text_of(sig("note")),
+						model: signals.text_of(sig("model")),
+						thinking: signals.text_of(sig("thinking")),
+						timeout_s: num("timeout", "the timeout (seconds)")?,
+						max_turns: num("turns", "turns")?,
+						max_tool_calls: num("tools", "tool calls")?,
+						max_cost: cost?,
+						network: signals.field(sig("network")).flag() ?? False,
+					}
+					match Profiles.check(edited) {
+						Ok(p) => Ok((Profiles.put(ps, p), "Profile ${name} saved."))
+						Err(BadProfile(why)) => Err(why)
+					}
+				})
+			["profile", "new", signal] => {
+				name = signals.text_of(signal).trim()
+				edit_profiles!(home, |ps| {
+					if ps.any(|p| p.name == name) {
+						Err("there is already a profile ${name}")
+					} else {
+						match Profiles.check(Profiles.blank(name)) {
+							Ok(p) => Ok((ps.append(p), "Profile ${name} added."))
+							Err(BadProfile(why)) => Err(why)
+						}
+					}
+				})
+			}
+			["profile", "delete", name] =>
+				match load!(home) {
+					Ok(model) =>
+						if name == "default" {
+							Err("default stays: other profiles fill in from it")
+						} else if Profiles.is_builtin(name) {
+							Err("${name} stays: the ${name} uses it where a step names none")
+						} else if !Profiles.used_in(Legion.workflows(model), name).is_empty() {
+							Err("${name} is in use; move those steps to another profile first")
+						} else {
+							edit_profiles!(home, |ps| Ok((ps.keep_if(|p| p.name != name), "Profile ${name} deleted.")))
+						}
+					Err(SiteFailed(msg)) => Err(msg)
+				}
+			["workflow", name, version] => assign!(home, name, version, signals)
+			_ => Err("unknown action: ${action}")
+		}
+
+	## Change the profiles: `f` gives the new list and what to say, or why
+	## not.
+	edit_profiles! : Str, (List(Profiles.Profile) -> Try((List(Profiles.Profile), Str), Str)) => Try(Str, Str)
+	edit_profiles! = |home, f| {
+		now = profiles!(home).map_err(|SiteFailed(why)| why)?
+		(next, message) = f(now)?
+		save_profiles!(home, next).map_err(|SiteFailed(why)| why)?
+		Ok(message)
+	}
+
+	## Save the profiles picked on a workflow's page as its next version,
+	## if the page showed the latest.
+	assign! : Str, Str, Str, JsonValue => Try(Str, Str)
+	assign! = |home, name, version, signals| {
+		model = load!(home).map_err(|SiteFailed(why)| why)?
+		def = Legion.workflow(model, name).map_err(|_| "there is no workflow ${name}")?
+		if def.version.to_str() != version {
+			return Err("${name} changed since the page showed it (it is now at version ${def.version.to_str()}); look again")
+		}
+		var $changed = def
+		for (n, i) in def.nodes.map_with_index(|n, i| (n, i)) {
+			if Workflow.working(n.kind) {
+				$changed = Workflow.set_attr($changed, n.name, "profile", signals.text_of(Pages.step_signal(i, 0).name))
+				roles = Profiles.roles_at(n)
+				if roles.len() > 1 {
+					for (role, j) in roles.map_with_index(|r, j| (r, j + 1)) {
+						$changed = Workflow.set_attr($changed, n.name, "${role}_profile", signals.text_of(Pages.step_signal(i, j).name))
+					}
+				}
+			}
+		}
+		if $changed.nodes == def.nodes {
+			Ok("Nothing changed.")
+		} else {
+			match record!(home, [Defined({ name, dot: $changed.dot })]) {
+				Ok({}) => Ok("${name} saved as version ${(def.version + 1).to_str()}.")
+				Err(Refused(why)) => Err(why)
+				Err(SiteFailed(msg)) => Err(msg)
+			}
+		}
+	}
+
+	## A new item: its repository (as git sees it) and request.
+	## The workflow a new work order picked ("build" when none).
+	flow_of : JsonValue -> Str
+	flow_of = |signals| {
+		name = signals.text_of("newflow").trim()
+		if name == "" "build" else name
+	}
+
+	start! : Str, Str, Str, Str => Try({ message : Str, go : Str }, Str)
+	start! = |home, repo, request, workflow|
+		if repo == "" or request == "" {
+			Err("A new item needs a repository and a request.")
+		} else {
+			match Cmd.exec!({ ..Cmd.new("git", ["rev-parse", "--show-toplevel"]), cwd: repo }) {
+				Ok(top) =>
+					match record_with!(home, |model| [Created({ id: Legion.next_id(model), repo: top.trim(), request, workflow })]) {
+						Ok(after) =>
+							match after.items.last() {
+								Ok(it) => Ok({ message: "#${it.id} started.", go: "/items/${it.id}" })
+								Err(_) => Ok({ message: "Started.", go: "" })
+							}
+						Err(Refused(why)) => Err(why)
+						Err(SiteFailed(msg)) => Err(msg)
+					}
+				Err(_) => Err("${repo} is not a git repository (paths are from where legion runs).")
+			}
+		}
+
+	## The overview at "/", the new-project form at "/new", a page per
+	## project at "/projects/<n>" and per item at "/items/<id>".
+	publish! : Str, Str, Pages.Doing => Try({}, [SiteFailed(Str)])
+	publish! = |home, fallback, doing| {
+		model = load!(home)?
+		title = Pages.title(model)
+		Viewer.publish!("/", title, Pages.overview(model, doing))
+		Viewer.publish!("/new", "New project · ${title}", Pages.new_project(model, doing))
+		for p in Pages.projects(model) {
+			Viewer.publish!("/projects/${p.n.to_str()}", "${p.name} · ${title}", Pages.project(model, p, doing))
+		}
+		for it in model.items {
+			files = files!(home, it)
+			Viewer.publish!("/items/${it.id}", "${Pages.title_of(it.request)} · ${Pages.title(model)}", Pages.item(model, it, files, doing))
+		}
+		profiles = profiles!(home).map_err(|SiteFailed(why)| why)
+		Viewer.publish!("/profiles", "Profiles · ${title}", Pages.profiles_page(model, profiles, { models: Agent.models!({}), fallback }, doing))
+		Viewer.publish!("/workflows", "Workflows · ${title}", Pages.workflows_page(model, doing))
+		for def in Legion.workflows(model) {
+			Viewer.publish!("/workflows/${def.name}", "${def.name} · ${title}", Pages.workflow_page(model, def, profiles, doing))
+		}
+		Ok({})
+	}
+
+	## An item's files, for its page (the layout is Work's).
+	files! : Str, Pipeline.Item => Pages.Files
+	files! = |home, it| {
+		dir = "${home}/items/${it.id}"
+		round = it.round.to_str()
+		read! = |path| File.read!("${dir}/${path}") ?? ""
+		md! = |text| if text.trim() == "" "" else Viewer.markdown!(text)
+		problems =
+			match it.transitions.last() {
+				Ok(t) if t.trigger == "invalid" and from_checks(it, t.from) => read!("spec/problems.md")
+				_ => ""
+			}
+		{
+			summary: md!(read!("spec/summary.md")),
+			spec: md!(read!("spec/SPEC.md")),
+			brief: md!(read!("spec/brief.md")),
+			checks: md!(read!("spec/checks.md")),
+			problems,
+			baseline: if it.round == 0 tail(read!("logs/baseline-${baselines(it).to_str()}.txt"), 40) else "",
+			tests_only: read!("spec/kind.txt").trim() == "tests",
+			verdict: said(read!("logs/verifier-${round}.json"), md!(verdict(read!("logs/verifier-${round}.md")))),
+			review: said(read!("logs/reviewer-${round}.json"), md!(verdict(read!("logs/reviewer-${round}.md")))),
+			check_output: tail(read!("logs/checks-${round}.txt"), 150),
+			diff: read!("review/diff-${round}.patch"),
+		}
+	}
+
+	## How many times the check writer ran (its last baseline's number).
+	baselines : Pipeline.Item -> U64
+	baselines = |it| it.runs.count_if(|r| r.role == "checker")
+
+	## Whether a node of the item's workflow writes checks.
+	from_checks : Pipeline.Item, Str -> Bool
+	from_checks = |it, name|
+		match Workflow.node(it.flow, name) {
+			Ok(n) => n.kind == WriteChecks
+			Err(_) => False
+		}
+
+	## A judge's verdict for its page: its saved answer, or the Markdown
+	## legion wrote under its reply.
+	said : Str, Str -> Pages.Said
+	said = |answer, written|
+		match JsonValue.parse(answer) {
+			Ok(j) => {
+				Judged({
+					pass: j.text_of("verdict") == "pass",
+					checks_defective: j.field("checksDefective").flag() ?? False,
+					summary: j.text_of("summary"),
+					findings: j.field("findings").items().map(|f| { severity: f.text_of("severity"), file: f.text_of("file"), criterion: f.text_of("criterion"), detail: f.text_of("detail") }),
+					questions: j.field("questions").items().map(|q| q.text() ?? ""),
+				})
+			}
+			Err(_) => if written == "" Nothing else Written(written)
+		}
+
+	## The verdict legion wrote under a judge's reply (after its last `---`).
+	verdict : Str -> Str
+	verdict = |log|
+		match Str.split_on(log, "\n\n---\n\n").last() {
+			Ok(v) => v
+			Err(_) => log
+		}
+
+	tail : Str, U64 -> Str
+	tail = |text, n| {
+		lines = Str.split_on(text, "\n")
+		if lines.len() <= n text else "[…]\n${Str.join_with(lines.drop_first(lines.len() - n), "\n")}"
+	}
+}

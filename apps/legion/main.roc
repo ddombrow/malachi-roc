@@ -1,0 +1,317 @@
+app [main!] { roc: "0.1.0", pf: platform "../../platform/main.roc" }
+
+import pf.Clock
+import pf.Cmd
+import pf.File
+import pf.Stderr
+import pf.Stdout
+import pf.Viewer
+import Journal
+import Legion
+import Pipeline
+import Profiles
+import Site
+import Steps
+import Workflow
+import Work
+
+# legion's pipeline over a journal. `run` drives items through their steps
+# (agents, checks, git) until each waits for a human; the other commands
+# show items and record decisions, and may run beside it: the driver reads
+# the journal again before every step. Every command replays the journal
+# from scratch, so each is a restart: what it shows is what the journal
+# alone rebuilds.
+usage : Str
+usage =
+	\\usage: legion [--home=DIR] COMMAND
+	\\
+	\\  run [--model=PROVIDER/MODEL] [--once] [--viewer=ADDR]
+	\\                                     run items' steps; --once: until every item waits, then exit
+	\\  show [ID]                          items, or one item's history
+	\\  new [--workflow=W] REPO REQUEST    start an item for the git repository REPO (workflow build)
+	\\  workflow NAME FILE.dot             define a workflow, or its next version, from DOT
+	\\  decide ID approve|revise|reject|review [REASON]
+	\\
+	\\By hand, standing in for steps:
+	\\  fire ID OUTCOME [NOTE]             the step's outcome: ready, invalid, built, passed, fail, ...
+	\\  ran ID ROLE ok|fail                spec, checker, builder, verifier, reviewer
+	\\  checks ID pass|fail [gate|tampered]
+	\\  verdict ID NODE pass|fail          a verify or judge step's verdict
+	\\  commit ID                          the commit for an accepted result landed
+	\\
+	\\legion keeps its journal and items in DIR (default .legion).
+
+main! : List(Str) => Try({}, _)
+main! = |args| {
+	(home_arg, rest) =
+		match args.drop_first(1) {
+			[first, .. as more] if first.starts_with("--home=") => (first.drop_prefix("--home="), more)
+			more => (".legion", more)
+		}
+	_ = Cmd.exec!(Cmd.new("mkdir", ["-p", home_arg]))?
+	home = Cmd.exec!(Cmd.new("realpath", [home_arg]))?.trim()
+	model = load!(home)?
+
+	batch : Legion.Model -> List(Journal.Entry)
+	batch =
+		match rest {
+			["run", .. as flags] => return drive!(home, flags)
+			["new", .. as given] if given.len() > 1 => {
+				(workflow, rest_args) =
+					match given {
+						[first, .. as more] if first.starts_with("--workflow=") => (first.drop_prefix("--workflow="), more)
+						_ => ("build", given)
+					}
+				(repo, words) =
+					match rest_args {
+						[r, .. as w] if w.len() > 0 => (r, w)
+						_ => {
+							Stderr.line!(usage)?
+							return Err(Exit(2))
+						}
+					}
+				match Cmd.exec!({ ..Cmd.new("git", ["rev-parse", "--show-toplevel"]), cwd: repo }) {
+					Ok(top) => |m| [Created({ id: Legion.next_id(m), repo: top.trim(), request: Str.join_with(words, " "), workflow })]
+					Err(_) => {
+						Stderr.line!("${repo} is not a git repository")?
+						return Err(Exit(2))
+					}
+				}
+			}
+			["workflow", name, file] =>
+				match File.read!(file) {
+					Ok(dot) => |_| [Defined({ name, dot })]
+					Err(_) => {
+						Stderr.line!("cannot read ${file}")?
+						return Err(Exit(2))
+					}
+				}
+			_ =>
+				match command(model, rest) {
+					Ok(Show(id)) => {
+						show!(model, id)?
+						return Ok({})
+					}
+					Ok(Record(e)) => |_| [e]
+					Err(Usage(msg)) => {
+						Stderr.line!(msg)?
+						Stderr.line!(usage)?
+						return Err(Exit(2))
+					}
+				}
+		}
+	match Site.record_with!(home, batch) {
+		Ok(after) =>
+			# A new item's id was chosen at the write; it is the last item.
+			match (batch(model), after.items.last()) {
+				([Created(_)], Ok(it)) => show!(after, it.id)
+				([entry, ..], _) => show!(after, id_of(entry))
+				_ => Ok({})
+			}
+		Err(Refused(why)) => {
+			Stderr.line!("refused: ${why}")?
+			Err(Exit(1))
+		}
+		Err(SiteFailed(msg)) => {
+			Stderr.line!(msg)?
+			Err(Exit(1))
+		}
+	}
+}
+
+load! : Str => Try(Legion.Model, _)
+load! = |home|
+	match Site.load!(home) {
+		Ok(m) => Ok(m)
+		Err(SiteFailed(msg)) => {
+			Stderr.line!(msg)?
+			Err(Exit(1))
+		}
+	}
+
+## Journal a batch of entries, all or none (`Site.record!`); a refused one
+## is reported and the batch dropped.
+record! : Str, List(Journal.Entry) => Try({}, _)
+record! = |home, entries|
+	match Site.record!(home, entries) {
+		Ok({}) => Ok({})
+		Err(Refused(why)) => {
+			Stderr.line!("not recorded: ${why}")?
+			Ok({})
+		}
+		Err(SiteFailed(msg)) => {
+			Stderr.line!(msg)?
+			Err(Exit(1))
+		}
+	}
+
+## The item is at this version: the first entry of a batch decided on it.
+at : Pipeline.Item -> Journal.Entry
+at = |it| At({ id: it.id, version: Pipeline.version(it) })
+
+## Run steps, oldest item first, finishing accepted commits before anything
+## else. Sequential for now: one step of one item at a time.
+drive! : Str, List(Str) => Try({}, _)
+drive! = |home, flags| {
+	model_name = flags.find_first(|f| f.starts_with("--model=")).map_ok(|f| f.drop_prefix("--model=")) ?? ""
+	if model_name != "" and !Profiles.is_model_ref(model_name) {
+		Stderr.line!("--model is provider/model, as malachi names it (such as opencode-go/claude-haiku-5-5), not ${model_name}")?
+		return Err(Exit(2))
+	}
+	once = flags.contains("--once")
+	serving =
+		match flags.find_first(|f| f.starts_with("--viewer=")) {
+			Ok(f) => {
+				url = Viewer.serve!(f.drop_prefix("--viewer="))?
+				Site.tick!(home, model_name, idle)
+				Stdout.line!("legion at ${url}")?
+				True
+			}
+			Err(_) => False
+		}
+	var $going = True
+	while $going {
+		model = load!(home)?
+		ctx = { home, model: model_name, roles: "${home}/roles", agent_timeout_s: 1800, checks_timeout_s: 900, serving, doing: idle, profiles: [], node: Pipeline.here(Pipeline.new("", "", Workflow.build)) }
+		match model.commits.first() {
+			Ok(c) => {
+				it = Legion.find(model, c.id)?
+				Stdout.line!("#${it.id}: committing on ${Work.branch(it)}")?
+				if serving Site.tick!(home, model_name, { id: it.id, what: "committing", agent: "" }) else {}
+				match Steps.commit!(ctx, it, { override: c.override, reason: c.reason }) {
+					Ok(entries) => record!(home, [at(it)].concat(entries))?
+					Err(WorkFailed(msg)) => {
+						Stderr.line!("#${it.id}: commit failed: ${msg}")?
+						return Err(Exit(1))
+					}
+				}
+			}
+			Err(_) =>
+				match model.items.find_first(|it| Pipeline.next(it) == Step(it.state)) {
+					Ok(it) => {
+						Stdout.line!("#${it.id}: ${it.state}, round ${it.round.to_str()}")?
+						doing = { id: it.id, what: Workflow.title(Pipeline.here(it)), agent: "" }
+						if serving Site.tick!(home, model_name, doing) else {}
+						# The step's results are journaled only if the item is still
+						# where the step started.
+						match Steps.step!({ ..ctx, doing }, it) {
+							Ok(entries) => record!(home, [at(it)].concat(entries))?
+							Err(WorkFailed(msg)) => {
+								Stderr.line!("#${it.id}: failed: ${msg}")?
+								record!(home, [at(it), Fired({ id: it.id, trigger: "fail", note: msg })])?
+							}
+						}
+						if serving Site.tick!(home, model_name, idle) else {}
+						after = load!(home)?
+						match Legion.find(after, it.id) {
+							Ok(now) => Stdout.line!(summary(after, now))?
+							Err(_) => {}
+						}
+					}
+					Err(_) =>
+						if once {
+							$going = False
+						} else if serving {
+							# Pages answer within half a second while idle.
+							for _ in [1, 2, 3, 4] {
+								Site.tick!(home, model_name, idle)
+								Clock.sleep_ms!(500)
+							}
+						} else {
+							Clock.sleep_ms!(2000)
+						}
+				}
+		}
+	}
+	show!(load!(home)?, "")
+}
+
+idle : { id : Str, what : Str, agent : Str }
+idle = { id: "", what: "", agent: "" }
+
+command : Legion.Model, List(Str) -> Try([Show(Str), Record(Journal.Entry)], [Usage(Str)])
+command = |model, args| {
+	item = |id| Legion.find(model, id).map_err(|Refused(why)| Usage(why))
+	round_of = |id| Ok(item(id)?.round)
+	match args {
+		[] | ["show"] => Ok(Show(""))
+		["show", id] => Ok(Show(id))
+		["decide", id, choice, .. as words] =>
+			match Journal.choice_of(choice) {
+				Ok(c) => Ok(Record(Decided({ id, choice: c, reason: Str.join_with(words, " ") })))
+				Err(_) => Err(Usage("not a decision: ${choice}"))
+			}
+		["fire", id, trigger, .. as words] => Ok(Record(Fired({ id, trigger, note: Str.join_with(words, " ") })))
+		["ran", id, role, outcome] => Ok(Record(Ran({ id, role, round: round_of(id)?, ok: outcome == "ok", spent: Pipeline.nothing_spent })))
+		["checks", id, outcome, .. as flags] =>
+			Ok(Record(Checked({ id, gate: flags.contains("gate"), round: round_of(id)?, passed: outcome == "pass", tampered: flags.contains("tampered") })))
+		["verdict", id, node, outcome] => Ok(Record(Judged({ id, node, round: round_of(id)?, pass: outcome == "pass" })))
+		["commit", id] => Ok(Record(Committed({ id: id })))
+		_ => Err(Usage("unknown command: ${Str.join_with(args, " ")}"))
+	}
+}
+
+id_of : Journal.Entry -> Str
+id_of = |entry|
+	match entry {
+		Defined(_) => ""
+		Created(e) => e.id
+		Based(e) => e.id
+		Noted(e) => e.id
+		Fired(e) => e.id
+		Decided(e) => e.id
+		Committed(e) => e.id
+		Ran(e) => e.id
+		Checked(e) => e.id
+		Judged(e) => e.id
+		At(e) => e.id
+	}
+
+show! : Legion.Model, Str => Try({}, _)
+show! = |model, id|
+	if id == "" {
+		if model.items.is_empty() {
+			Stdout.line!("no items")
+		} else {
+			for it in model.items {
+				Stdout.line!(summary(model, it))?
+			}
+			Ok({})
+		}
+	} else {
+		match Legion.find(model, id) {
+			Ok(it) => {
+				Stdout.line!(summary(model, it))?
+				Stdout.line!("  request: ${it.request}")?
+				for t in it.transitions {
+					note = if t.note == "" "" else "  (${t.note})"
+					Stdout.line!("  ${t.from} --${t.trigger}--> ${t.to}, round ${t.round.to_str()}${note}")?
+				}
+				problems = Pipeline.readiness(it)
+				if Pipeline.waiting(it) and Pipeline.reviewing(it) == OnResult and !problems.is_empty() {
+					Stdout.line!("  not passed: ${Str.join_with(problems, "; ")}")?
+				}
+				if it.feedback != "" {
+					Stdout.line!("  feedback for the next run: ${it.feedback.replace_each("\n", " ")}")?
+				}
+				Ok({})
+			}
+			Err(Refused(why)) => Stdout.line!(why)
+		}
+	}
+
+summary : Legion.Model, Pipeline.Item -> Str
+summary = |model, it| {
+	next =
+		if model.commits.any(|c| c.id == it.id) {
+			"commit waiting"
+		} else {
+			match Pipeline.next(it) {
+				Step(s) => "next: run the ${s} step"
+				WaitForHuman => "waiting for a human"
+				Stopped => "failed: ${it.error}; retry (decide revise) or reject"
+				Finished => "done"
+			}
+		}
+	"#${it.id} ${it.state} (${it.flow.name}), round ${it.round.to_str()}: ${next}"
+}

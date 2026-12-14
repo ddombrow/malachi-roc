@@ -1,0 +1,1195 @@
+import pf.Html as H
+import pf.Datastar as D
+import pf.JsonValue
+import Legion
+import Pipeline
+import Profiles
+import Workflow
+
+## legion's pages in the viewer, laid out like legion's own web UI: a
+## sidebar listing the work orders, and a main pane with either the form for
+## a new one ("/") or one item ("/items/<id>"): its checkpoint, verdicts,
+## checks, diff, spec, runs, decisions and activity. Pure: the driver reads
+## the files and renders the Markdown (`Site`), and publishes what this
+## returns. Buttons post to `/act/...`, which `Site` acts on.
+##
+## Pages are built as `Html` and rendered once, by the public functions:
+## text is escaped there, and the only unescaped HTML is what goes through
+## `H.raw` (the host's rendered Markdown and the brand's SVG).
+Pages := [].{
+
+	## What the driver is doing now, for the pages: the item and the step,
+	## or nothing; `agent`, the role whose agent is working, if one is.
+	Doing : { id : Str, what : Str, agent : Str }
+
+	## A verifier's or final reviewer's verdict, from its answer.
+	Judgement : {
+		pass : Bool,
+		checks_defective : Bool,
+		summary : Str,
+		findings : List({ severity : Str, file : Str, criterion : Str, detail : Str }),
+		questions : List(Str),
+	}
+
+	## A verdict for the page: from the judge's answer, or (for rounds from
+	## before answers were saved) the Markdown legion wrote, or nothing.
+	Said : [Judged(Judgement), Written(Str), Nothing]
+
+	## An item's files, read and rendered for its page. Markdown is already
+	## HTML; the rest is text.
+	Files : {
+		summary : Str,
+		spec : Str,
+		brief : Str,
+		checks : Str,
+		problems : Str,
+		baseline : Str,
+		tests_only : Bool,
+		verdict : Said,
+		review : Said,
+		check_output : Str,
+		diff : Str,
+	}
+
+	no_files : Files
+	no_files = { summary: "", spec: "", brief: "", checks: "", problems: "", baseline: "", tests_only: False, verdict: Nothing, review: Nothing, check_output: "", diff: "" }
+
+	## The page title: legion's, with how many items wait for you.
+	title : Legion.Model -> Str
+	title = |model| {
+		n = model.items.count_if(|it| needs_you(model, it))
+		if n == 0 "legion" else "(${n.to_str()}) legion"
+	}
+
+	# ---- projects ----------------------------------------------------------
+
+	## A project: legion's projects are configured; here they are the
+	## repositories items were started in, numbered in the order they first
+	## appear (the journal only grows, so the numbers hold).
+	Project : { n : U64, name : Str, repo : Str, items : List(Pipeline.Item) }
+
+	projects : Legion.Model -> List(Project)
+	projects = |model| {
+		var $ps = []
+		for it in model.items {
+			match $ps.find_first(|p| p.repo == it.repo) {
+				Ok(_) => { $ps = $ps.map(|p| if p.repo == it.repo { ..p, items: p.items.append(it) } else p) }
+				Err(_) => { $ps = $ps.append({ n: $ps.len() + 1, name: base_name(it.repo), repo: it.repo, items: [it] }) }
+			}
+		}
+		$ps
+	}
+
+	project_of : Legion.Model, Pipeline.Item -> Try(Project, [NotFound])
+	project_of = |model, it| projects(model).find_first(|p| p.repo == it.repo)
+
+	base_name : Str -> Str
+	base_name = |path|
+		match Str.split_on(path.trim(), "/").keep_if(|x| x != "").last() {
+			Ok(name) => name
+			Err(_) => path
+		}
+
+	# ---- the overview ("/") ------------------------------------------------
+
+	## legion's overview: a card per project, and one to start another.
+	overview : Legion.Model, Doing -> Str
+	overview = |model, doing| {
+		cards = projects(model).map(|p| card(model, p, doing))
+		add = H.a([H.class("card add"), H.href("/new")], [H.span([], [H.text("+")]), H.text(" New project")])
+		body = H.div([H.id("overview"), H.class("overview")], [
+			H.h2([], [H.text("Projects")]),
+			H.div([H.class("cards")], cards.append(add)),
+			H.p([H.class("empty")], [H.text("Open a project to start a work order. Each one stops for you twice: after the spec, and after the work is verified.")]),
+		])
+		frame(model, None, "", doing, body)
+	}
+
+	card : Legion.Model, Project, Doing -> H.Html
+	card = |model, p, doing| {
+		waiting = p.items.keep_if(|it| needs_you(model, it))
+		running = p.items.count_if(|it| doing.id == it.id or (Pipeline.next(it) |> is_step and !Pipeline.failed(it)) or committing(model, it))
+		accepted = p.items.count_if(|it| Pipeline.accepted(it))
+		stopped = p.items.count_if(|it| Pipeline.failed(it))
+		shown = waiting.take_first(3).map(waiting_link)
+		more = if waiting.len() > 3 H.li([H.class("meta")], [H.text("and ${(waiting.len() - 3).to_str()} more")]) else H.none
+		list = H.when(!waiting.is_empty(), H.ul([H.class("waiting")], shown.append(more)))
+		count = |n, cls, what| H.when(n > 0, H.span([H.class("n ${cls}")], [H.b([], [H.text(n.to_str())]), H.text(" ${what}")]))
+		H.article([H.classes(["card", if waiting.is_empty() "" else "needs-you"])], [
+			H.a([H.class("cover"), H.href("/projects/${p.n.to_str()}"), H.attr("aria-label", "Open ${p.name}")], []),
+			H.header([], [H.h3([], [H.text(p.name)])]),
+			H.p([H.class("mono repo"), H.title(p.repo)], [H.text(p.repo)]),
+			list,
+			H.footer([], [
+				count(waiting.len(), "wait", "waiting on you"),
+				count(running, "run", "running"),
+				count(accepted, "ok", "accepted"),
+				count(stopped, "bad", "stopped"),
+				H.span([H.class("meta")], [H.text("${p.items.len().to_str()} item${if p.items.len() == 1 "" else "s"}")]),
+			]),
+		])
+	}
+
+	is_step : Pipeline.Next -> Bool
+	is_step = |n|
+		match n {
+			Step(_) => True
+			_ => False
+		}
+
+	waiting_label : Pipeline.Item -> Str
+	waiting_label = |it| if Pipeline.failed(it) "failed" else if Pipeline.reviewing(it) == OnSpec "spec" else "result"
+
+	## A link to an item waiting for you, labelled with what it waits for.
+	waiting_link : Pipeline.Item -> H.Html
+	waiting_link = |it|
+		H.li([], [H.a([H.href("/items/${it.id}")], [state_pill(it, waiting_label(it)), H.text(" ${title_of(it.request)}")])])
+
+	# ---- a project ("/projects/<n>") and a new one ("/new") -----------------
+
+	## A project's page: the form for a new work order in its repository.
+	project : Legion.Model, Project, Doing -> Str
+	project = |model, p, doing| {
+		request = D.signal("newrequest${Legion.next_id(model)}")
+		post = D.post(["act", "newin", p.n.to_str(), request.name])
+		form = H.section([H.class("workorder"), D.init_text(request), D.init_text(flow_signal)], [
+			H.h2([], [H.text("New work order")]),
+			H.p([H.class("in")], [H.text("for "), H.b([], [H.text(p.name)]), H.text(" "), H.span([H.class("mono")], [H.text(p.repo)])]),
+			flow_picker(model),
+			request_box(request, post, D.blank(request)),
+		])
+		frame(model, Some(p), "", doing, H.many([form, waiting_you(model, p.items)]))
+	}
+
+	## A work order in a repository legion has no items for yet.
+	new_project : Legion.Model, Doing -> Str
+	new_project = |model, doing| {
+		repo = D.signal("newrepo")
+		request = D.signal("newrequest${Legion.next_id(model)}")
+		post = D.post(["act", "new", request.name])
+		form = H.section([H.class("workorder"), D.init_text(repo), D.init_text(request), D.init_text(flow_signal)], [
+			H.h2([], [H.text("New project")]),
+			H.p([H.class("in")], [H.text("A project is a git repository; its first work order starts it.")]),
+			H.input([H.class("mono"), D.bind(repo), H.placeholder("Repository path, such as ../some-repo (relative to where legion runs)")]),
+			flow_picker(model),
+			request_box(request, post, "${D.blank(request)} || ${D.blank(repo)}"),
+		])
+		frame(model, None, "", doing, form)
+	}
+
+	## The workflow a new work order follows (`Site.flow_of` reads it).
+	flow_signal : D.Signal
+	flow_signal = D.signal("newflow")
+
+	## A choice of workflow, when there is more than the built-in one.
+	flow_picker : Legion.Model -> H.Html
+	flow_picker = |model| {
+		flows = Legion.workflows(model)
+		if flows.len() < 2 {
+			H.none
+		} else {
+			H.label([H.class("field")], [
+				H.span([H.class("name")], [H.text("workflow")]),
+				H.select([D.bind(flow_signal)], flows.map(|d| H.option([H.value(if d.name == "build" "" else d.name)], [H.text(if d.label == "" d.name else "${d.name}: ${d.label}")]))),
+			])
+		}
+	}
+
+	## The request's text box and Start button; `post` starts it, and
+	## `disabled` says when it cannot.
+	request_box : D.Signal, Str, Str -> H.Html
+	request_box = |request, post, disabled|
+		H.many([
+			markdown_box(request, 4, "What should be built? Markdown works.", ".workorder button.primary", [D.on("keydown", "(evt.ctrlKey || evt.metaKey) && evt.key == 'Enter' && ${D.ref(request)}.trim() && ${post}")]),
+			H.div([H.class("actions")], [
+				H.span([H.class("hint")], [H.text("It stops for you twice: after the spec, and after the work is verified. Ctrl+Enter starts it.")]),
+				H.button([H.class("primary"), D.on_click(post), D.disabled_when(disabled)], [H.text("Start")]),
+			]),
+		])
+
+	## A box for Markdown: a textarea bound to the signal, which the page's
+	## editor script (OverType, `viewer/assets/editor.js`) draws a Markdown
+	## editor over, in the box after it. Ctrl+Enter in the editor presses the
+	## button `submit` selects, if any. Without the script, the textarea
+	## shows as it is.
+	markdown_box : D.Signal, U64, Str, Str, List(H.Attr) -> H.Html
+	markdown_box = |signal, rows, placeholder, submit, attrs|
+		H.many([
+			H.textarea([H.class("md"), D.bind(signal), H.rows(rows), H.placeholder(placeholder)].concat(H.attrs_when(submit != "", [H.attr("md-submit", submit)])).concat(attrs), []),
+			H.div([H.id("${signal.name}-editor"), H.class("md-editor")].concat(D.ignore), []),
+		])
+
+	waiting_you : Legion.Model, List(Pipeline.Item) -> H.Html
+	waiting_you = |model, list|
+		match list.keep_if(|it| needs_you(model, it)) {
+			[] => H.div([H.class("empty")], [H.p([], [H.text("Pick a work order on the left, or start one above.")])])
+			for_you => H.section([H.class("waiting-you")], [H.h2([], [H.text("Waiting for you")]), H.ul([H.class("waiting")], for_you.map(waiting_link))])
+		}
+
+	## Whether the item waits for a decision (and is not being committed).
+	needs_you : Legion.Model, Pipeline.Item -> Bool
+	needs_you = |model, it| {
+		n = Pipeline.next(it)
+		(n == WaitForHuman or n == Stopped) and !committing(model, it)
+	}
+
+	# ---- an item -----------------------------------------------------------
+
+	## An item's page body.
+	item : Legion.Model, Pipeline.Item, Files, Doing -> Str
+	item = |model, it, files, doing| {
+		at_spec = Pipeline.waiting(it) and Pipeline.reviewing(it) == OnSpec
+		at_result = Pipeline.waiting(it) and Pipeline.reviewing(it) == OnResult
+		checks =
+			match Pipeline.latest_checks(it, False) {
+				Ok(c) if files.check_output != "" => checks_box("checks", "round ${c.round.to_str()}", c.passed, c.tampered, files.check_output)
+				_ => H.none
+			}
+		baseline = H.when(files.baseline != "" and (at_spec or Pipeline.kind(it) == WriteChecks), checks_box("checks", "baseline", baseline_passed(files.baseline), False, files.baseline))
+		diff = H.when(files.diff != "", folded("diff", at_result, H.text("diff (round ${it.round.to_str()})"), [diff_html(files.diff)]))
+		spec = H.when(files.spec != "", folded("spec", at_spec, H.text("spec"), [
+			H.when(files.summary != "", H.div([H.class("summary")], [H.raw(files.summary)])),
+			H.div([H.class("md")], [H.raw(files.spec)]),
+			H.when(files.checks != "", H.div([H.class("md checks-report")], [H.raw(files.checks)])),
+		]))
+		brief = H.when(files.brief != "", folded("spec", False, H.text("scout's brief"), [H.div([H.class("md")], [H.raw(files.brief)])]))
+		current =
+			match project_of(model, it) {
+				Ok(p) => Some(p)
+				Err(_) => None
+			}
+		frame(model, current, it.id, doing, H.div([H.id("detail")], [
+			head(model, it, files, doing),
+			checkpoint(model, it, files),
+			verdict_box("Verifier", files.verdict),
+			verdict_box("Final review", files.review),
+			checks,
+			baseline,
+			diff,
+			spec,
+			brief,
+			runs(it, doing),
+			decisions(it),
+			activity(it),
+		]))
+	}
+
+	## A `details` that stays as the reader left it when the page is patched.
+	folded : Str, Bool, H.Html, List(H.Html) -> H.Html
+	folded = |class, open, label, children|
+		H.details([H.class(class), D.preserve("open")].concat(H.attrs_when(open, [H.flag("open")])), [H.summary([], [label])].concat(children))
+
+	head : Legion.Model, Pipeline.Item, Files, Doing -> H.Html
+	head = |model, it, files, doing|
+		H.div([H.class("head")], [
+			H.h1([], [H.text(title_of(it.request)), H.when(files.tests_only, H.many([H.text(" "), H.span([H.class("kind")], [H.text("tests only")])]))]),
+			H.p([H.class("sub")], [
+				pills(it),
+				H.when(it.round > 0, H.many([H.text(" "), H.span([H.class("meta")], [H.text("round ${it.round.to_str()}")])])),
+				H.text(" "),
+				H.when(doing.id == it.id, live(it, doing)),
+				H.text(" ${state_help(model, it)}"),
+			]),
+			H.p([H.class("sub mono")], [
+				H.text("${it.repo} · legion/${it.id}${if it.base == "" "" else " from ${short(it.base)}"} · #${it.id} · "),
+				H.a([H.href("/workflows/${it.flow.name}")], [H.text(it.flow.name)]),
+				H.text(if it.flow.version == 0 "" else " v${it.flow.version.to_str()}"),
+			]),
+			totals(it),
+		])
+
+	running_now : Doing -> H.Html
+	running_now = |doing| H.span([H.class("running")], [H.text(doing.what)])
+
+	## The step running on this item, and while an agent works, a way to
+	## watch it (the agent viewer, which comes back here) and to stop it
+	## (the step then fails, to be retried or rejected).
+	live : Pipeline.Item, Doing -> H.Html
+	live = |it, doing|
+		if doing.agent == "" {
+			running_now(doing)
+		} else {
+			H.many([
+				running_now(doing),
+				H.text(" "),
+				H.a([H.class("watch"), H.href("/agents?back=/items/${it.id}"), H.title("Its prompts, tool calls and replies as they happen")], [H.text("watch live")]),
+				H.text(" "),
+				H.button([H.class("danger small"), H.title("Stop the ${doing.agent}; the step fails, and can be retried"), D.on_click(D.post(["act", "stop", it.id]))], [H.text("Stop")]),
+			])
+		}
+
+	## The decision the item waits for.
+	checkpoint : Legion.Model, Pipeline.Item, Files -> H.Html
+	checkpoint = |model, it, files| {
+		at_spec = Pipeline.reviewing(it) == OnSpec
+		reason = D.signal("reason${it.id}at${it.round.to_str()}${it.state}")
+		post = |choice| D.post(["act", "decide", it.id, choice, Pipeline.version(it).to_str(), reason.name])
+		act = |choice, attrs, label| H.button([D.on_click(post(choice))].concat(attrs), [H.text(label)])
+		needs_reason = [D.disabled_when(D.blank(reason)), H.title("Give a reason first")]
+		box = |placeholder| markdown_box(reason, 3, placeholder, "", [])
+		wrap = |children| H.section([H.class("checkpoint"), D.init_text(reason)], children)
+		hint = |children| H.p([H.class("hint")], children)
+		why = box("Why? (needed to revise; kept with the decision either way)")
+		if committing(model, it) {
+			H.section([H.class("checkpoint")], [
+				H.h2([], [H.text("Committing")]),
+				H.p([], [H.text("Accepted; legion is committing the work to "), H.code([], [H.text("legion/${it.id}")]), H.text(".")]),
+			])
+		} else if Pipeline.failed(it) {
+			in_round = if it.round > 0 " in round ${it.round.to_str()}" else ""
+			wrap([
+				H.h2([], [H.text("${step_name(it)} failed${in_round}")]),
+				H.pre([H.class("err")], [H.text(it.error)]),
+				box("Optional note for the agent on retry"),
+				H.div([H.class("actions")], [act("revise", [], "Retry"), act("reject", [H.class("danger")], "Abandon")]),
+			])
+		} else if Pipeline.next(it) != WaitForHuman {
+			H.none
+		} else if at_spec {
+			after = if files.tests_only "Approving takes the check writer's tests as the work and goes straight to verifying; no builder runs." else "Approving starts the builder against these checks; a note with it goes to the builder."
+			wrap([
+				H.h2([], [H.text("Approve the spec?")]),
+				H.when(files.problems != "", H.div([H.class("problem")], [
+					H.b([], [H.text("legion still finds the checks invalid")]),
+					H.text(" after the check writer's attempts. Building against them will fail; revise unless you know better."),
+					H.pre([], [H.text(files.problems)]),
+				])),
+				baseline_says(files),
+				hint([H.text("${after} Revise sends your note to the spec agent, then the check writer.")]),
+				why,
+				H.div([H.class("actions")], [
+					act("approve", [H.class("primary")], "Approve spec"),
+					act("revise", needs_reason, "Revise"),
+					act("reject", [H.class("danger")], "Reject"),
+				]),
+			])
+		} else {
+			problems = Pipeline.readiness(it)
+			ready = problems.is_empty()
+			reviewed = files.review != Nothing
+			questions =
+				match files.review {
+					Judged(j) if !j.questions.is_empty() =>
+						H.div([H.class("questions")], [H.b([], [H.text("The final reviewer asks you:")]), H.ul([], j.questions.map(|q| H.li([], [H.text(q)])))])
+					_ => H.none
+				}
+			review_hint = if reviewed "" else " Final review sends your note, as your reasoning, to the final reviewer, and brings its verdict back here."
+			wrap([
+				H.h2([], [H.text("Accept the work?")]),
+				H.when(!ready, H.div([H.class("problem")], [
+					H.b([], [H.text("This has not passed:")]),
+					H.text(" ${Str.join_with(problems, "; ")}. Accepting anyway needs a reason, which goes into the commit message."),
+				])),
+				questions,
+				hint([
+					H.text("Accepting commits the worktree to "),
+					H.code([], [H.text("legion/${it.id}")]),
+					H.text("; merging is up to you. Revise sends your note to the builder for another round.${review_hint}"),
+				]),
+				why,
+				H.div([H.class("actions")], [
+					if ready act("approve", [H.class("primary")], "Accept") else act("approve", [H.class("warnbtn")].concat(needs_reason), "Accept anyway"),
+					act("revise", needs_reason, "Revise"),
+					H.when(!reviewed and !ready, act("review", [], "Run final review")),
+					act("reject", [H.class("danger")], "Reject"),
+				]),
+			])
+		}
+	}
+
+	## What the baseline run says about the checks, for the spec review.
+	baseline_says : Files -> H.Html
+	baseline_says = |files| {
+		say = |problem, bold, rest| H.div([H.classes(["baseline", if problem "problem" else ""])], [H.b([], [H.text(bold)]), H.text(rest)])
+		if files.baseline == "" {
+			H.none
+		} else {
+			passed = baseline_passed(files.baseline)
+			if files.tests_only {
+				if passed {
+					say(False, "The tests pass on today's code, as they should", " for test-only work: they pin what the code does now.")
+				} else {
+					say(True, "The tests fail on today's code.", " For test-only work they must pass: either they are wrong, or they found a bug.")
+				}
+			} else if passed {
+				say(True, "The checks already pass before the build,", " so they may not test anything new.")
+			} else {
+				say(False, "The checks fail before the build, as they should.", " Check that the failures are the new tests'.")
+			}
+		}
+	}
+
+	## Whether a checks run's output ends in a zero exit.
+	baseline_passed : Str -> Bool
+	baseline_passed = |output| output.trim().ends_with("[exit 0]")
+
+	checks_box : Str, Str, Bool, Bool, Str -> H.Html
+	checks_box = |kind, label, passed, tampered, output| {
+		result = if passed "pass" else "fail"
+		H.details([H.class("checks ${result}"), D.preserve("open")], [
+			H.summary([], [
+				H.text("${kind} "),
+				H.b([], [H.text(label)]),
+				H.text(": ${result}"),
+				H.when(tampered, H.many([H.text(" · "), H.span([H.class("warn")], [H.text("the builder changed check files")])])),
+			]),
+			H.pre([], [H.text(output)]),
+		])
+	}
+
+	verdict_box : Str, Said -> H.Html
+	verdict_box = |who, said|
+		match said {
+			Nothing => H.none
+			Written(md) => H.section([H.class("verdict")], [H.h2([], [H.text(who)]), H.div([H.class("md")], [H.raw(md)])])
+			Judged(j) => {
+				v = if j.pass "pass" else "fail"
+				defective = if j.checks_defective " · checks defective" else ""
+				finding = |f|
+					H.li([], [
+						H.span([H.class("sev sev-${f.severity}")], [H.text(f.severity)]),
+						H.text(" "),
+						H.when(f.criterion != "", H.many([H.b([], [H.text("#${f.criterion}")]), H.text(" ")])),
+						H.when(f.file != "", H.many([H.code([], [H.text(f.file)]), H.text(" ")])),
+						H.text(f.detail),
+					])
+				H.section([H.class("verdict v-${v}")], [
+					H.h2([], [H.text("${who}: ${v}${defective}")]),
+					H.p([], [H.text(j.summary)]),
+					H.when(!j.findings.is_empty(), H.ul([], j.findings.map(finding))),
+				])
+			}
+		}
+
+	runs : Pipeline.Item, Doing -> H.Html
+	runs = |it, doing| {
+		cell = |text| H.td([], [H.text(text)])
+		# Runs journaled before usage was kept have none to show.
+		unknown = H.span([H.class("meta")], [H.text("?")])
+		rows = it.runs.map(|r| {
+			outcome = if r.ok "ok" else "error"
+			sp = r.spent
+			cells =
+				if sp.turns > 0 {
+					[
+						H.td([H.class("mono")], [H.text(sp.model)]),
+						cell(sp.turns.to_str()),
+						cell(tokens(sp.tokens)),
+						H.td([], [if sp.cost_micros > 0 H.text(dollars(sp.cost_micros)) else unknown]),
+						cell(duration(sp.ms)),
+					]
+				} else {
+					List.repeat(H.td([], [unknown]), 5)
+				}
+			H.tr([], [cell(r.role), cell(r.round.to_str())].concat(cells).append(H.td([H.class("o-${outcome}")], [H.text(outcome)])))
+		})
+		current = H.when(doing.id == it.id, H.tr([H.class("current")], [H.td([], [running_now(doing)]), cell(it.round.to_str())].concat(List.repeat(cell(""), 5)).append(H.td([H.class("o-running")], [H.text("running")]))))
+		if rows.is_empty() and doing.id != it.id {
+			H.none
+		} else {
+			heads = ["agent", "round", "model", "turns", "tokens", "cost", "time", "outcome"].map(|h| H.th([], [H.text(h)]))
+			H.section([H.class("runs")], [H.h2([], [H.text("Runs")]), H.table([], [H.tr([], heads)].concat(rows).append(current))])
+		}
+	}
+
+	## The item's runs in all: tokens and cost, for its header.
+	totals : Pipeline.Item -> H.Html
+	totals = |it| {
+		var $toks = 0
+		var $cost = 0
+		for r in it.runs {
+			$toks = $toks + r.spent.tokens
+			$cost = $cost + r.spent.cost_micros
+		}
+		H.when($toks > 0, H.p([H.class("sub")], [H.text("${tokens($toks)} tokens · ${dollars($cost)}")]))
+	}
+
+	## Tokens the way legion shows them: 950, 48.2k, 1.3M.
+	tokens : U64 -> Str
+	tokens = |n|
+		if n < 1000 {
+			n.to_str()
+		} else if n < 1_000_000 {
+			"${(n // 1000).to_str()}.${((n % 1000) // 100).to_str()}k"
+		} else {
+			"${(n // 1_000_000).to_str()}.${((n % 1_000_000) // 100_000).to_str()}M"
+		}
+
+	## Millionths of a dollar, to a hundredth of a cent: $0.0613.
+	dollars : U64 -> Str
+	dollars = |micros| {
+		units = (micros + 50) // 100
+		frac = (units % 10000).to_str()
+		zeros = Str.repeat("0", 4 - frac.count_utf8_bytes())
+		whole = (units // 10000).to_str()
+		Str.concat("$", "${whole}.${zeros}${frac}")
+	}
+
+	## Milliseconds as legion shows a run's time: 850ms, 42s, 3m07s, 1h02m.
+	duration : U64 -> Str
+	duration = |ms| {
+		s = ms // 1000
+		two = |n| if n < 10 "0${n.to_str()}" else n.to_str()
+		if ms < 1000 {
+			"${ms.to_str()}ms"
+		} else if s < 60 {
+			"${s.to_str()}s"
+		} else if s < 3600 {
+			"${(s // 60).to_str()}m${two(s % 60)}s"
+		} else {
+			"${(s // 3600).to_str()}h${two((s % 3600) // 60)}m"
+		}
+	}
+
+	decisions : Pipeline.Item -> H.Html
+	decisions = |it| {
+		decision = |d|
+			H.li([], [
+				H.b([], [H.text(checkpoint_name(d.checkpoint))]),
+				H.text(" ${choice_name(d.choice)}${if d.reason == "" "" else ": ${d.reason}"} "),
+				H.span([H.class("meta")], [H.text("round ${d.round.to_str()}")]),
+			])
+		H.when(!it.decisions.is_empty(), H.section([H.class("decisions")], [H.h2([], [H.text("Decisions")]), H.ul([], it.decisions.map(decision))]))
+	}
+
+	activity : Pipeline.Item -> H.Html
+	activity = |it| {
+		move = |t|
+			H.li([], [
+				H.span([H.class("meta")], [H.text("r${t.round.to_str()}")]),
+				H.text(" ${node_title(it, t.from)} "),
+				H.b([], [H.text(t.trigger)]),
+				H.text(" → ${node_title(it, t.to)}${if t.note == "" "" else ": ${clip(t.note, 300)}"}"),
+			])
+		lis = if it.transitions.is_empty() [H.li([H.class("meta")], [H.text("Nothing yet.")])] else it.transitions.map(move)
+		H.section([H.class("activity")], [H.h2([], [H.text("Activity")]), H.ol([H.id("activity")], lis)])
+	}
+
+	# ---- agent profiles ("/profiles") --------------------------------------
+
+	## The signals of profile `i`'s form, by field.
+	profile_signal : U64, Str -> D.Signal
+	profile_signal = |i, field| D.signal("prof${i.to_str()}${field}")
+
+	## The models malachi can run (`Agent.models!`).
+	Models : List({ provider : Str, id : Str })
+
+	## A profile's model as the pickers show it: its provider, and the model
+	## as "provider/id". A bare id is looked up in malachi's list; one not
+	## there is under "other".
+	model_choice : Models, Str -> { provider : Str, value : Str }
+	model_choice = |models, model|
+		if model == "" {
+			{ provider: "", value: "" }
+		} else {
+			match Str.split_first(model, "/") {
+				Ok({ before, after: _ }) => { provider: before, value: model }
+				Err(_) =>
+					match models.find_first(|m| m.id == model) {
+						Ok(m) => { provider: m.provider, value: "${m.provider}/${m.id}" }
+						Err(_) => { provider: "other", value: model }
+					}
+			}
+		}
+
+	## The model's id under its provider, as the model box shows it.
+	model_id : { provider : Str, value : Str } -> Str
+	model_id = |c| if c.provider == "other" c.value else c.value.drop_prefix("${c.provider}/")
+
+	## Each provider's models, once per page, for the model boxes to offer
+	## (`models-<provider>`).
+	model_lists : Models -> H.Html
+	model_lists = |models|
+		H.Many(providers_of(models).map(|pr| H.datalist([H.id("models-${pr}")], models.keep_if(|m| m.provider == pr).map(|m| H.option([H.value(m.id)], [])))))
+
+	providers_of : Models -> List(Str)
+	providers_of = |models| models.fold([], |acc, m| if acc.contains(m.provider) acc else acc.append(m.provider))
+
+	## A provider, then a box for one of its models that offers the
+	## provider's list as you type (`model_lists`). Together they set `model`
+	## to "provider/id"; `inherit` (no provider) leaves it empty, and a new
+	## provider empties the box. Without malachi's list, a text box.
+	model_picker : Models, Str, { provider : D.Signal, id : D.Signal, model : D.Signal }, Str -> H.Html
+	model_picker = |models, current, sigs, inherit|
+		if models.is_empty() {
+			H.input([D.bind(sigs.model), H.placeholder(inherit), H.class("mono")])
+		} else {
+			chosen = model_choice(models, current)
+			known = providers_of(models)
+			providers = if chosen.provider == "" or known.contains(chosen.provider) known else known.append(chosen.provider)
+			pr = D.ref(sigs.provider)
+			id = D.ref(sigs.id)
+			combine = "${D.ref(sigs.model)} = ${pr} == '' ? '' : ${pr} == 'other' ? ${id}.trim() : ${pr} + '/' + ${id}.trim()"
+			H.span([H.class("model-pick"), H.attr("data-effect", combine)], [
+				H.select([D.bind(sigs.provider), D.on("change", "${id} = ''")], [H.option([H.value("")], [H.text(inherit)])].concat(providers.map(|p| H.option([H.value(p)], [H.text(p)])))),
+				H.input([D.bind(sigs.id), D.attr_from("list", "'models-' + ${pr}"), H.attr("data-show", "${pr} != ''"), H.placeholder("type to filter"), H.attr("autocomplete", "off"), H.class("mono")]),
+			])
+		}
+
+	## The agent profiles, each a form, with the workflow steps that use it.
+	## `profiles` is what `profiles.json` holds, or why it could not be read;
+	## `models` what malachi can run (empty: not known yet), `fallback`
+	## legion's `--model` ("": malachi's default).
+	profiles_page : Legion.Model, Try(List(Profiles.Profile), Str), { models : Models, fallback : Str }, Doing -> Str
+	profiles_page = |model, profiles, { models, fallback }, doing| {
+		intro = H.p([H.class("in")], [
+			H.text("A profile is the model an agent runs on and its harness settings. A workflow's steps name the profile their agents use ("),
+			H.a([H.href("/workflows")], [H.text("workflows")]),
+			H.text("); where a step names none, each of legion's agents uses the profile named after it, set up as legion sets them up, and any other role uses "),
+			H.b([], [H.text("default")]),
+			H.text(". What a profile leaves empty, default gives; what default leaves empty keeps legion's defaults: its --model, the role's thinking level, a 30-minute timeout, malachi's limits. Kept in "),
+			H.code([], [H.text(".legion/profiles.json")]),
+			H.text("."),
+		])
+		body =
+			match profiles {
+				Ok(ps) => {
+					flows = Legion.workflows(model)
+					d = ps.find_first(|p| p.name == "default") ?? Profiles.blank("default")
+					cards = ps.map_with_index(|p, i| profile_card(flows, models, placeholders(d, fallback), p, i))
+					name = D.signal("newprofile")
+					add = H.section([H.class("profile add"), D.init_text(name)], [
+						H.h3([], [H.text("New profile")]),
+						H.p([H.class("hint")], [H.text("It starts empty: everything from default.")]),
+						H.div([H.class("actions")], [
+							H.input([D.bind(name), H.placeholder("name, such as deep or cheap"), H.class("mono")]),
+							H.button([H.class("primary"), D.on_click(D.post(["act", "profile", "new", name.name])), D.disabled_when(D.blank(name))], [H.text("Add")]),
+						]),
+					])
+					H.div([H.class("profiles")], cards.append(add))
+				}
+				Err(why) => H.div([H.class("problem")], [H.b([], [H.text("profiles.json cannot be used: ")]), H.text(why), H.text(". Fix the file; until then, steps fail rather than guess.")])
+			}
+		frame(model, None, "", doing, H.div([H.id("profiles")], [H.h2([], [H.text("Agent profiles")]), intro, body, model_lists(models)]))
+	}
+
+	## What each empty field of a profile stands for: for default, legion's
+	## own settings; for the rest, "default: " and what default gives.
+	Placeholders : { model : Str, thinking : Str, timeout : Str, turns : Str, tools : Str, cost : Str }
+
+	placeholders : Profiles.Profile, Str -> { top : Placeholders, rest : Placeholders }
+	placeholders = |d, fallback| {
+		legion = {
+			model: if fallback != "" "--model: ${fallback}" else "malachi's default model",
+			thinking: "per role",
+			timeout: "1800",
+			turns: "malachi's limit",
+			tools: "malachi's limit",
+			cost: "none",
+		}
+		given = |value, otherwise| "default: ${if value != "" value else otherwise}"
+		count = |n, otherwise| given(if n == 0 "" else n.to_str(), otherwise)
+		{
+			top: legion,
+			rest: {
+				model: given(d.model, if fallback != "" fallback else legion.model),
+				thinking: given(d.thinking, legion.thinking),
+				timeout: count(d.timeout_s, legion.timeout),
+				turns: count(d.max_turns, legion.turns),
+				tools: count(d.max_tool_calls, legion.tools),
+				cost: given(if d.max_cost > 0.0 Profiles.cost_text(d.max_cost) else "", legion.cost),
+			},
+		}
+	}
+
+	profile_card : List(Workflow.Def), Models, { top : Placeholders, rest : Placeholders }, Profiles.Profile, U64 -> H.Html
+	profile_card = |flows, models, holders, p, i| {
+		sig = |field| profile_signal(i, field)
+		text = |field, value| D.init(sig(field), JsonValue.quote(value))
+		number = |n| if n == 0 "" else n.to_str()
+		field = |label, control, hint| H.label([H.class("field")], [H.span([H.class("name")], [H.text(label)]), control, H.span([H.class("hint")], [H.text(hint)])])
+		ph = if p.name == "default" holders.top else holders.rest
+		input = |name, placeholder| H.input([D.bind(sig(name)), H.placeholder(placeholder)])
+		used = Profiles.used_in(flows, p.name)
+		uses =
+			if used.is_empty() {
+				H.p([H.class("hint")], [H.text("No workflow step uses it.")])
+			} else {
+				H.ul([H.class("used")], used.map(|u| H.li([], [H.a([H.href("/workflows/${u.workflow}")], [H.span([H.class("mono")], [H.text(u.workflow)]), H.text(" · ${u.title}")])])))
+			}
+		in_use = !used.is_empty()
+		delete =
+			if Profiles.is_builtin(p.name) or in_use {
+				H.none
+			} else {
+				H.button([H.class("danger"), D.on_click("confirm('Delete the profile ${p.name}?') && ${D.post(["act", "profile", "delete", p.name])}")], [H.text("Delete")])
+			}
+		H.section([
+			H.class("profile"),
+			H.id("profile-${p.name}"),
+			text("note", p.note),
+			text("provider", model_choice(models, p.model).provider),
+			text("modelid", model_id(model_choice(models, p.model))),
+			text("model", model_choice(models, p.model).value),
+			text("thinking", p.thinking),
+			text("timeout", number(p.timeout_s)),
+			text("turns", number(p.max_turns)),
+			text("tools", number(p.max_tool_calls)),
+			text("cost", if p.max_cost > 0.0 Profiles.cost_text(p.max_cost) else ""),
+			D.init(sig("network"), if p.network "true" else "false"),
+		], [
+			H.h3([], [H.text(p.name)]),
+			H.div([H.class("fields")], [
+				field("what it is for", H.input([D.bind(sig("note")), H.placeholder("a line for whoever picks it")]), ""),
+				field("model", model_picker(models, p.model, { provider: sig("provider"), id: sig("modelid"), model: sig("model") }, ph.model), if models.is_empty() "provider/model as malachi names it, such as opencode-go/claude-haiku-5-5" else ""),
+				field("thinking", H.select([D.bind(sig("thinking"))], Profiles.thinking_levels.map(|l| H.option([H.value(l)], [H.text(if l != "" l else ph.thinking)]))), ""),
+				field("timeout", input("timeout", ph.timeout), "seconds per run"),
+				field("turns", input("turns", ph.turns), "model calls per run"),
+				field("tool calls", input("tools", ph.tools), "per run"),
+				field("cost cap", input("cost", ph.cost), "USD per run"),
+				H.label([H.class("field check")], [H.input([H.type("checkbox"), D.bind(sig("network"))]), H.span([H.class("name")], [H.text("network")]), H.span([H.class("hint")], [H.text("let its commands reach the network")])]),
+			]),
+			H.div([H.class("used-in")], [H.h4([], [H.text("Used in")]), uses]),
+			H.div([H.class("actions")], [H.button([H.class("primary"), D.on_click(D.post(["act", "profile", "save", p.name, i.to_str()]))], [H.text("Save")]), delete]),
+		])
+	}
+
+	# ---- workflows ("/workflows", "/workflows/<name>") -----------------------
+
+	## The workflows, each with what it is for and how much it is used.
+	workflows_page : Legion.Model, Doing -> Str
+	workflows_page = |model, doing| {
+		card_for = |def| {
+			using = model.items.count_if(|it| it.flow.name == def.name)
+			steps = def.nodes.count_if(|n| Workflow.working(n.kind))
+			H.article([H.class("card")], [
+				H.a([H.class("cover"), H.href("/workflows/${def.name}"), H.attr("aria-label", "Open ${def.name}")], []),
+				H.header([], [H.h3([], [H.text(def.name)])]),
+				H.p([], [H.text(def.label)]),
+				H.footer([], [
+					H.span([H.class("meta")], [H.text(if def.version == 0 "built in" else "version ${def.version.to_str()}")]),
+					H.span([H.class("meta")], [H.text("${steps.to_str()} steps")]),
+					H.span([H.class("meta")], [H.text("${using.to_str()} item${if using == 1 "" else "s"}")]),
+				]),
+			])
+		}
+		body = H.div([H.id("workflows"), H.class("overview")], [
+			H.h2([], [H.text("Workflows")]),
+			H.p([H.class("in")], [
+				H.text("A workflow is the steps a work order goes through and where each outcome leads. Each step's agents run on a "),
+				H.a([H.href("/profiles")], [H.text("profile")]),
+				H.text(". An item keeps the version it started with."),
+			]),
+			H.div([H.class("cards")], Legion.workflows(model).map(card_for)),
+		])
+		frame(model, None, "", doing, body)
+	}
+
+	## The signal for the profile of a node (`role` "") or of one role at it.
+	step_signal : U64, U64 -> D.Signal
+	step_signal = |node, role| D.signal("wf${node.to_str()}r${role.to_str()}")
+
+	## A workflow: its steps, with a profile picker for each and for each
+	## agent at a step that runs more than one; its moves; its DOT.
+	## The workflow as DOT to draw: each agent step shows the profile it
+	## uses when that is not `default`, and any role's own.
+	graphviz : Workflow.Def -> Str
+	graphviz = |def| Workflow.graphviz(def, profile_note)
+
+	profile_note : Workflow.Node -> Str
+	profile_note = |n|
+		if Workflow.working(n.kind) {
+			shared = Workflow.attr(n.attrs, "profile")
+			own = Profiles.roles_at(n).keep_if(|role| Workflow.attr(n.attrs, "${role}_profile") != "").map(|role| "${role}: ${Workflow.attr(n.attrs, "${role}_profile")}")
+			Str.join_with((if shared == "" or shared == "default" [] else [shared]).concat(own), "\n")
+		} else {
+			""
+		}
+
+	## A workflow's page: its graph (drawn by Graphviz in the browser,
+	## `viewer/assets/graph.js`), its DOT folded, the steps with a profile
+	## picker for each agent, and its moves. A new version is a new graph
+	## element (its id), so page updates keep the drawing until it changes.
+	workflow_page : Legion.Model, Workflow.Def, Try(List(Profiles.Profile), Str), Doing -> Str
+	workflow_page = |model, def, profiles, doing| {
+		names = (profiles ?? []).map(|p| p.name)
+		picker = |signal, current, fallback| {
+			known = if current == "" or names.contains(current) [] else [H.option([H.value(current)], [H.text("${current} (missing)")])]
+			H.select([D.bind(signal)], [H.option([H.value("")], [H.text(fallback)])].concat(known).concat(names.map(|n| H.option([H.value(n)], [H.text(n)]))))
+		}
+		var $inits = []
+		var $rows = []
+		for (n, i) in def.nodes.map_with_index(|n, i| (n, i)) {
+			kind = H.td([H.class("mono")], [H.text(Workflow.kind_name(n.kind))])
+			if Workflow.working(n.kind) {
+				shared = Workflow.attr(n.attrs, "profile")
+				signal = step_signal(i, 0)
+				$inits = $inits.append(D.init(signal, JsonValue.quote(shared)))
+				$rows = $rows.append(H.tr([], [H.td([], [H.b([], [H.text(Workflow.title(n))])]), kind, H.td([], [H.text(Str.join_with(Profiles.roles_at(n), ", "))]), H.td([], [picker(signal, shared, Str.join_with(Profiles.roles_at(n).map(|r| Profiles.role_default(r)), ", "))])]))
+				roles = Profiles.roles_at(n)
+				if roles.len() > 1 {
+					for (role, j) in roles.map_with_index(|r, j| (r, j + 1)) {
+						own = Workflow.attr(n.attrs, "${role}_profile")
+						rs = step_signal(i, j)
+						$inits = $inits.append(D.init(rs, JsonValue.quote(own)))
+						$rows = $rows.append(H.tr([H.class("sub")], [H.td([], [H.text("↳ the ${role}")]), H.td([], []), H.td([], []), H.td([], [picker(rs, own, "the step's")])]))
+					}
+				}
+			} else {
+				what = if n.kind == Checkpoint "you decide" else "ends ${Workflow.result(n)}"
+				$rows = $rows.append(H.tr([H.class("human")], [H.td([], [H.text(Workflow.title(n))]), kind, H.td([], [H.text(what)]), H.td([], [])]))
+			}
+		}
+		moves = def.edges.map(|e| {
+			conditions = [
+				if e.max_rounds > 0 "while round < ${e.max_rounds.to_str()}" else "",
+				if e.max_visits > 0 "at most ${e.max_visits.to_str()}×${if e.since == "" "" else " since ${e.since}"}" else "",
+				if e.not_asked "unless you asked" else "",
+				if e.new_round "new round" else "",
+			].keep_if(|c| c != "")
+			H.tr([], [H.td([], [H.text(node_title_in(def, e.from))]), H.td([], [H.b([], [H.text(e.outcome)])]), H.td([], [H.text(node_title_in(def, e.to))]), H.td([H.class("meta")], [H.text(Str.join_with(conditions, " · "))])])
+		})
+		version = if def.version == 0 "built in" else "version ${def.version.to_str()}"
+		problem =
+			match profiles {
+				Ok(_) => H.none
+				Err(why) => H.div([H.class("problem")], [H.text("profiles.json cannot be used: ${why}")])
+			}
+		body = H.div([H.id("workflow")], [
+			H.div([H.class("head")], [H.h1([], [H.text(def.name)]), H.p([H.class("sub")], [H.text("${def.label} · ${version}")])]),
+			problem,
+			H.section([H.class("graph gv"), H.id("gv-${def.name}-${def.version.to_str()}"), H.attr("data-graphviz", graphviz(def))].concat(D.ignore), []),
+			folded("spec", False, H.text("DOT"), [H.pre([], [H.text(def.dot)])]),
+			H.section([H.class("steps")].concat($inits), [
+				H.h2([], [H.text("Steps")]),
+				H.table([], [H.tr([], ["step", "kind", "agents", "profile"].map(|h| H.th([], [H.text(h)])))].concat($rows)),
+				H.div([H.class("actions")], [
+					H.span([H.class("hint")], [H.text("Saving makes a new version; items already started keep theirs. "), H.a([H.href("/profiles")], [H.text("Edit profiles")])]),
+					H.button([H.class("primary"), D.on_click(D.post(["act", "workflow", def.name, def.version.to_str()]))], [H.text("Save")]),
+				]),
+			]),
+			H.section([H.class("moves")], [
+				H.h2([], [H.text("Moves")]),
+				H.table([], [H.tr([], ["from", "on", "to", "when"].map(|h| H.th([], [H.text(h)])))].concat(moves)),
+				H.p([H.class("hint")], [H.text("Of an outcome's moves, the first allowed is taken; with none, the step fails. Any step can fail, then be retried or abandoned.")]),
+			]),
+		])
+		frame(model, None, "", doing, body)
+	}
+
+	node_title_in : Workflow.Def, Str -> Str
+	node_title_in = |def, name|
+		match Workflow.node(def, name) {
+			Ok(n) => Workflow.title(n)
+			Err(_) => name
+		}
+
+	# ---- the frame ---------------------------------------------------------
+
+	## The page: the sidebar (the project switcher and the work orders, of
+	## the current project or all), and `body` beside it, rendered.
+	frame : Legion.Model, [Some(Project), None], Str, Doing, H.Html -> Str
+	frame = |model, current, active, doing, body| {
+		all = projects(model)
+		here =
+			match current {
+				Some(p) => p.n
+				None => 0
+			}
+		summary =
+			match current {
+				Some(p) => [H.b([], [H.text(p.name)]), H.span([H.class("mono repo"), H.title(p.repo)], [H.text(p.repo)])]
+				None => [H.b([], [H.text("All projects")]), H.span([H.class("repo")], [H.text("${all.len().to_str()} project${if all.len() == 1 "" else "s"}")])]
+			}
+		link = |url, attrs, active_now, label| H.li(attrs, [H.a([H.href(url)].concat(H.attrs_when(active_now, [H.class("active")])), [H.text(label)])])
+		switch = H.section([H.class("current")], [
+			H.h2([], [H.text("Project")]),
+			H.details([H.class("switch")], [
+				H.summary([], summary),
+				H.ul([], [link("/", [], here == 0, "All projects")]
+					.concat(all.map(|p| H.li([], [H.a([H.href("/projects/${p.n.to_str()}"), H.title(p.repo)].concat(H.attrs_when(p.n == here, [H.class("active")])), [H.text(p.name)])])))
+					.append(link("/new", [H.class("add")], False, "+ New project"))),
+			]),
+		])
+		(heading, shown) =
+			match current {
+				Some(p) => ("Work orders", p.items)
+				None => ("All work orders", model.items)
+			}
+		H.main([H.id("page"), H.class("legion")], [
+			H.aside([], [
+				brand,
+				switch,
+				H.nav([H.class("side-nav")], [
+					H.a([H.href("/workflows")], [H.text("Workflows")]),
+					H.a([H.href("/profiles")], [H.text("Profiles")]),
+				]),
+				now(doing),
+				H.h2([H.class("list-head")], [H.text(heading)]),
+				items(shown, active, doing, current == None),
+			]),
+			H.section([H.class("main")], [body]),
+		]).render()
+	}
+
+	brand : H.Html
+	brand = H.a([H.href("/"), H.class("brand")], [
+		H.raw("<svg class='icon' viewBox='0 0 24 24' aria-hidden='true'><rect width='24' height='24' rx='6' fill='currentColor'/><g fill='var(--panel)'><rect x='4.5' y='4.5' width='4' height='4' rx='1' opacity='.5'/><rect x='10' y='4.5' width='4' height='4' rx='1' opacity='.5'/><rect x='15.5' y='4.5' width='4' height='4' rx='1' opacity='.5'/><rect x='4.5' y='10' width='4' height='4' rx='1' opacity='.75'/><rect x='10' y='10' width='4' height='4' rx='1' opacity='.75'/><rect x='15.5' y='10' width='4' height='4' rx='1' opacity='.75'/><rect x='4.5' y='15.5' width='4' height='4' rx='1'/><rect x='10' y='15.5' width='4' height='4' rx='1'/><rect x='15.5' y='15.5' width='4' height='4' rx='1'/></g></svg>"),
+		H.span([], [H.text("legion")]),
+	])
+
+	now : Doing -> H.Html
+	now = |doing|
+		H.p([H.class("hint now")], [
+			if doing.id == "" H.text("Idle.") else H.a([H.href("/items/${doing.id}")], [H.span([H.class("running")], [H.text("#${doing.id}: ${doing.what}")])]),
+		])
+
+	## The work orders, newest first.
+	items : List(Pipeline.Item), Str, Doing, Bool -> H.Html
+	items = |shown, active, doing, with_project| {
+		entry = |it| {
+			proj = if with_project "${base_name(it.repo)} · " else ""
+			meta = if doing.id == it.id running_now(doing) else H.text("${proj}#${it.id}${if it.round > 0 " · round ${it.round.to_str()}" else ""}")
+			H.li(H.attrs_when(it.id == active, [H.class("active")]), [
+				H.a([H.href("/items/${it.id}")], [pills(it), H.span([H.class("title")], [H.text(title_of(it.request))]), H.span([H.class("meta")], [meta])]),
+			])
+		}
+		var $newest = []
+		for it in shown {
+			$newest = [entry(it)].concat($newest)
+		}
+		H.ul([H.id("items"), H.class("items")], if shown.is_empty() [H.li([H.class("none")], [H.text("No items yet.")])] else $newest)
+	}
+
+	# ---- pieces ------------------------------------------------------------
+
+	pills : Pipeline.Item -> H.Html
+	pills = |it|
+		H.many([
+			state_pill(it, Workflow.title(Pipeline.here(it))),
+			H.when(Pipeline.failed(it), H.many([H.text(" "), H.span([H.class("state s-failed")], [H.text("failed")])])),
+		])
+
+	state_pill : Pipeline.Item, Str -> H.Html
+	state_pill = |it, label| H.span([H.class("state s-${state_class(it)}")], [H.text(label)])
+
+	state_class : Pipeline.Item -> Str
+	state_class = |it|
+		if Pipeline.failed(it) {
+			"failed"
+		} else {
+			match Pipeline.kind(it) {
+				Specify => "new"
+				WriteChecks => "new"
+				Build => "building"
+				Verify => "verifying"
+				Judge => "reviewing"
+				Checkpoint => if Pipeline.reviewing(it) == OnSpec "spec_review" else "result_review"
+				End => if Pipeline.accepted(it) "accepted" else "rejected"
+			}
+		}
+
+	## A node's name for people, by its name in the item's workflow.
+	node_title : Pipeline.Item, Str -> Str
+	node_title = |it, name|
+		match Workflow.node(it.flow, name) {
+			Ok(n) => Workflow.title(n)
+			Err(_) => name
+		}
+
+	committing : Legion.Model, Pipeline.Item -> Bool
+	committing = |model, it| model.commits.any(|c| c.id == it.id)
+
+	## One line on where the item stands (legion's state-help).
+	state_help : Legion.Model, Pipeline.Item -> Str
+	state_help = |model, it|
+		if committing(model, it) {
+			"Accepted; committing."
+		} else if Pipeline.failed(it) {
+			"This step failed; retry it or abandon the item."
+		} else {
+			match Pipeline.kind(it) {
+				Checkpoint => if Pipeline.reviewing(it) == OnSpec "Waiting for you to review the spec." else "Waiting for you to review the result."
+				Specify => "Writing the spec."
+				WriteChecks => "Writing and trying the checks."
+				Build => "Building."
+				Verify => "Verifying."
+				Judge => "${Workflow.title(Pipeline.here(it))}."
+				End => if Pipeline.accepted(it) "Accepted and committed." else "Rejected."
+			}
+		}
+
+	step_name : Pipeline.Item -> Str
+	step_name = |it|
+		match Pipeline.kind(it) {
+			Specify => "Writing the spec"
+			WriteChecks => "Writing the checks"
+			Build => "Building"
+			Verify => "Verifying"
+			Judge => "The ${Workflow.title(Pipeline.here(it))}"
+			_ => Workflow.title(Pipeline.here(it))
+		}
+
+	checkpoint_name : Pipeline.Checkpoint -> Str
+	checkpoint_name = |c|
+		match c {
+			OnSpec => "spec"
+			OnResult => "result"
+			OnFailure => "failure"
+		}
+
+	choice_name : Pipeline.Choice -> Str
+	choice_name = |c|
+		match c {
+			Approve => "approve"
+			Revise => "revise"
+			Reject => "reject"
+			Review => "final review"
+		}
+
+	## A request's first line, cut to 80 characters (legion's title).
+	title_of : Str -> Str
+	title_of = |request| {
+		first =
+			match Str.split_first(request.trim(), "\n") {
+				Ok({ before, after: _ }) => before.trim()
+				Err(_) => request.trim()
+			}
+		clip(first, 80)
+	}
+
+	## A diff with its added, removed and hunk lines marked.
+	diff_html : Str -> H.Html
+	diff_html = |diff| {
+		max = 1500
+		lines = Str.split_on(diff, "\n")
+		shown = lines.take_first(max).map(|line| {
+			class =
+				if line.starts_with("diff --git") {
+					"file"
+				} else if line.starts_with("+++") or line.starts_with("---") or line.starts_with("index ") {
+					"meta"
+				} else if line.starts_with("@@") {
+					"hunk"
+				} else if line.starts_with("+") {
+					"add"
+				} else if line.starts_with("-") {
+					"del"
+				} else {
+					""
+				}
+			if class == "" H.text(line) else H.span([H.class(class)], [H.text(line)])
+		})
+		var $out = []
+		for line in shown {
+			$out = if $out.is_empty() [line] else $out.concat([H.text("\n"), line])
+		}
+		cut = if lines.len() > max H.many([H.text("\n"), H.span([H.class("meta")], [H.text("… ${(lines.len() - max).to_str()} more lines")])]) else H.none
+		H.pre([], $out.append(cut))
+	}
+
+	clip : Str, U64 -> Str
+	clip = |s, n|
+		if s.count_utf8_bytes() <= n {
+			s
+		} else {
+			"${Str.from_utf8(s.to_utf8().take_first(n - 1)) ?? ""}…"
+		}
+
+	short : Str -> Str
+	short = |sha| Str.from_utf8(sha.to_utf8().take_first(10)) ?? sha
+}
+
+expect Pages.diff_html("+a\n-<b>\n c").render() == "<pre><span class=\"add\">+a</span>\n<span class=\"del\">-&lt;b&gt;</span>\n c</pre>"
+expect Pages.title_of("  Add a flag\n\nmore words ") == "Add a flag"
+expect Pages.overview(Legion.empty, { id: "", what: "", agent: "" }).contains("No items yet")
+expect {
+	model = Legion.replay("created\t1\t/r/one\tx\ncreated\t2\t/r/two\ty\ncreated\t3\t/r/one\tz\n").model
+	ps = Pages.projects(model)
+	ps.map(|p| (p.n, p.name, p.items.len())) == [(1, "one", 2), (2, "two", 1)]
+}
+expect {
+	model = Legion.replay("created\t1\t/r\tx\nfired\t1\tspec_ready\t\nfired\t1\tchecks_ready\t\n").model
+	page = Pages.overview(model, { id: "", what: "", agent: "" })
+	page.contains("<span class=\"state s-spec_review\">spec</span> x") and page.contains("<b>1</b> waiting on you") and Pages.title(model) == "(1) legion"
+}
+expect {
+	model = Legion.replay("created\t1\t/r\tx\nfired\t1\tspec_ready\t\nfired\t1\tchecks_ready\t\n").model
+	match model.items.first() {
+		Ok(it) => {
+			page = Pages.item(model, it, Pages.no_files, { id: "", what: "", agent: "" })
+			page.contains("Approve the spec?") and page.contains("@post('/act/decide/1/approve/2/reason1at0specreview')")
+		}
+		Err(_) => False
+	}
+}
+expect {
+	model = Legion.replay("created\t1\t/r\tAdd <b>x</b>\n").model
+	match Pages.projects(model).first() {
+		Ok(p) => {
+			page = Pages.project(model, p, { id: "", what: "", agent: "" })
+			page.contains("Add &lt;b&gt;x&lt;/b&gt;") and page.contains("data-signals:newrequest2__ifmissing") and page.contains("@post('/act/newin/1/newrequest2')")
+		}
+		Err(_) => False
+	}
+}
+expect Pages.tokens(950) == "950" and Pages.tokens(48_230) == "48.2k" and Pages.tokens(1_340_000) == "1.3M"
+expect Pages.dollars(61_250) == Str.concat("$", "0.0613") and Pages.dollars(1_500_000) == Str.concat("$", "1.5000") and Pages.dollars(0) == Str.concat("$", "0.0000")
+expect Pages.duration(850) == "850ms" and Pages.duration(42_100) == "42s" and Pages.duration(187_000) == "3m07s" and Pages.duration(3_725_000) == "1h02m"
+
+# The drawing names a step's profile only when it is not `default`, and each role's own.
+expect {
+	dot = Pages.graphviz(Workflow.set_attr(Workflow.set_attr(Workflow.build, "spec", "scout_profile", "cheap"), "build", "profile", "deep"))
+	dot.contains("  spec [label=<<b>spec</b><br/><font point-size=\"10\">scout: cheap</font>>, class=step];")
+	and dot.contains("  build [label=<<b>build</b><br/><font point-size=\"10\">deep</font>>, class=step];")
+	and dot.contains("  verify [label=<<b>verify</b>>, class=step];")
+}
+
+# While an agent works, its item's page links to it live and can stop it; between agents it cannot.
+expect {
+	model = Legion.replay("created\t1\t/r\tx\n").model
+	match Legion.find(model, "1") {
+		Ok(it) => {
+			working = Pages.item(model, it, Pages.no_files, { id: "1", what: "spec: the scout is working", agent: "scout" })
+			between = Pages.item(model, it, Pages.no_files, { id: "1", what: "spec", agent: "" })
+			working.contains("href=\"/agents?back=/items/1\"")
+			and working.contains("@post('/act/stop/1')")
+			and !between.contains("/act/stop/")
+			and !working.contains("href=\"/agents\">Agents")
+		}
+		Err(_) => False
+	}
+}
+
+# A profile's model splits into provider and "provider/id"; a bare id is
+# found in malachi's list, or put under "other".
+expect {
+	models = [{ provider: "opencode-go", id: "claude-haiku-5-5" }, { provider: "opencode-go", id: "grok-4.7" }, { provider: "openrouter", id: "x/y" }]
+	Pages.model_choice(models, "") == { provider: "", value: "" }
+	and Pages.model_choice(models, "openrouter/x/y") == { provider: "openrouter", value: "openrouter/x/y" }
+	and Pages.model_choice(models, "claude-haiku-5-5") == { provider: "opencode-go", value: "opencode-go/claude-haiku-5-5" }
+	and Pages.model_choice(models, "mystery") == { provider: "other", value: "mystery" }
+}
+
+# The picker: a provider select, a model box offering that provider's list
+# as you type, the two combined into "provider/id"; the lists once per page.
+expect {
+	models = [{ provider: "opencode-go", id: "claude-haiku-5-5" }, { provider: "openrouter", id: "anthropic/claude-sonnet-5-5" }]
+	sigs = { provider: D.signal("pp"), id: D.signal("pi"), model: D.signal("pm") }
+	html = H.render(Pages.model_picker(models, "elsewhere/m", sigs, "default: x/y"))
+	lists = H.render(Pages.model_lists(models))
+	html.contains("<option value=\"openrouter\">openrouter</option>")
+	and html.contains("<option value=\"elsewhere\">elsewhere</option>")
+	and html.contains("data-attr:list=\"'models-' + $pp\"")
+	and html.contains("data-effect=\"$pm = $pp == '' ? '' : $pp == 'other' ? $pi.trim() : $pp + '/' + $pi.trim()\"")
+	and html.contains("data-on:change=\"$pi = ''\"")
+	and lists.contains("<datalist id=\"models-openrouter\"><option value=\"anthropic/claude-sonnet-5-5\"></option></datalist>")
+	and Pages.model_id({ provider: "openrouter", value: "openrouter/anthropic/claude-sonnet-5-5" }) == "anthropic/claude-sonnet-5-5"
+	and Pages.model_id({ provider: "other", value: "mystery" }) == "mystery"
+	and H.render(Pages.model_picker([], "", sigs, "default: x/y")).contains("<input")
+}
+
+# Empty fields say what they stand for: default's own values, else legion's.
+expect {
+	d = { ..Profiles.blank("default"), thinking: "high", max_turns: 40 }
+	h = Pages.placeholders(d, "opencode-go/claude-haiku-5-5")
+	bare = Pages.placeholders(Profiles.blank("default"), "")
+	h.top.model == "--model: opencode-go/claude-haiku-5-5"
+	and h.rest.model == "default: opencode-go/claude-haiku-5-5"
+	and h.rest.thinking == "default: high"
+	and h.rest.turns == "default: 40"
+	and h.rest.timeout == "default: 1800"
+	and h.rest.cost == "default: none"
+	and bare.rest.model == "default: malachi's default model"
+	and bare.rest.thinking == "default: per role"
+}

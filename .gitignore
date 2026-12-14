@@ -1,0 +1,8 @@
+/target
+/platform/targets/
+/examples/*/main
+/runs/
+/.tools/
+/tools/view/main
+/apps/legion/legion
+/.legion/

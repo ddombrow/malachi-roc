@@ -1,0 +1,368 @@
+import pf.JsonValue
+import Answers
+import Journal
+import Pipeline
+import Site
+import Work
+import Workflow
+
+## legion's stages, ported from internal/pipeline: each runs one step of an
+## item (agents, checks, git) and returns what happened as journal entries,
+## ending with the trigger for the state machine. Nothing here changes the
+## item; the driver applies and journals the entries. A step that fails
+## returns `WorkFailed`, which the driver records as `Fail`; one interrupted
+## leaves no entries, so it runs again.
+Steps := [].{
+
+	step! : Work.Ctx, Pipeline.Item => Try(List(Journal.Entry), [WorkFailed(Str)])
+	step! = |given, it| {
+		profiles =
+			match Site.profiles!(given.home) {
+				Ok(ps) => ps
+				Err(SiteFailed(why)) => return Err(WorkFailed(why))
+			}
+		ctx = { ..given, profiles, node: Pipeline.here(it) }
+		made = Work.ensure_worktree!(ctx, it)?
+		based = if made.made [Based({ id: it.id, base: made.base })] else []
+		item = { ..it, base: made.base }
+		rest =
+			match Pipeline.kind(item) {
+				Specify => specify!(ctx, item)?
+				WriteChecks => write_checks!(ctx, item)?
+				Build => build!(ctx, item)?
+				Verify => verify!(ctx, item)?
+				Judge => review!(ctx, item)?
+				_ => return Err(WorkFailed("nothing runs at ${item.state}"))
+			}
+		Ok(based.concat(rest))
+	}
+
+	## The commit an accepted result asked for, on the item's branch.
+	commit! : Work.Ctx, Pipeline.Item, { override : Bool, reason : Str } => Try(List(Journal.Entry), [WorkFailed(Str)])
+	commit! = |ctx, it, c| {
+		message = Answers.commit_message({
+			id: it.id,
+			request: it.request,
+			report: Work.read_or_empty!("${Work.logs_dir(ctx, it)}/builder-${it.round.to_str()}-report.md"),
+			goal: Answers.goal(Work.read_or_empty!("${Work.spec_dir(ctx, it)}/SPEC.md")),
+			override: c.override,
+			reason: c.reason,
+		})
+		Work.commit!(ctx, it, message)?
+		Ok([Committed({ id: it.id })])
+	}
+
+	# ---- spec ------------------------------------------------------------
+
+	specify! : Work.Ctx, Pipeline.Item => Try(List(Journal.Entry), [WorkFailed(Str)])
+	specify! = |ctx, it| {
+		spec_dir = Work.spec_dir(ctx, it)
+		checkout = Work.scratch!(ctx, it, "specwt")?
+		result = specify_in!(ctx, it, checkout)
+		Work.drop!(it, checkout)
+		runs = result?
+		# Like legion's finishSpec: no SPEC.md goes back to the agent while
+		# the workflow allows it another try.
+		if Work.exists!("${spec_dir}/SPEC.md") {
+			Ok(runs.concat([Noted({ id: it.id, feedback: "" }), Fired({ id: it.id, trigger: "ready", note: "" })]))
+		} else if Pipeline.leads_to(it, "invalid").is_ok() {
+			Ok(runs.concat([Noted({ id: it.id, feedback: "You finished without writing .legion/SPEC.md. Write it." }), Fired({ id: it.id, trigger: "invalid", note: "" })]))
+		} else {
+			Err(WorkFailed("the spec agent wrote no SPEC.md"))
+		}
+	}
+
+	specify_in! : Work.Ctx, Pipeline.Item, Str => Try(List(Journal.Entry), [WorkFailed(Str)])
+	specify_in! = |ctx, it, checkout| {
+		spec_dir = Work.spec_dir(ctx, it)
+		# The scout briefs the spec agent once per item; revisions reuse it.
+		brief_path = "${spec_dir}/brief.md"
+		scouted =
+			if Work.read_or_empty!(brief_path).trim() != "" {
+				[]
+			} else {
+				scout = Work.ask!(ctx, "scout", checkout, "Brief the spec agent for this request:\n\n${it.request}")?
+				brief = scout.reply.trim()
+				if brief == "" {
+					return Err(WorkFailed("the scout finished without a brief"))
+				}
+				Work.write!(brief_path, "${brief}\n")?
+				Work.write!("${Work.logs_dir(ctx, it)}/scout-1.md", brief)?
+				[Ran({ id: it.id, role: "scout", round: it.round, ok: True, spent: scout.spent })]
+			}
+		Work.share_spec!(ctx, it, checkout)?
+		revise =
+			if it.feedback == "" {
+				""
+			} else {
+				"\n\nYou wrote a spec for this before; it is at .legion/SPEC.md. Revise it.\n\n${it.feedback}"
+			}
+		brief = Work.read_or_empty!(brief_path)
+		task = "Request:\n\n${it.request}\n\nYour working directory is a scratch checkout of the repository at ${short(it.base)}. Write the spec to .legion/SPEC.md.\n\nThe scout's brief (also in .legion/brief.md):\n\n${brief}${revise}"
+		n = count(it, "spec") + 1
+		got = Work.ask_for!(ctx, "spec", checkout, task, Answers.spec_answer)?
+		Work.write!("${Work.logs_dir(ctx, it)}/spec-${n.to_str()}.md", got.reply)?
+		kind = Answers.spec_kind(got.answer, got.reply)
+		Work.write!("${spec_dir}/summary.md", "${kind.summary}\n")?
+		Work.write!("${spec_dir}/kind.txt", if kind.tests "tests\n" else "change\n")?
+		written = "${checkout}/.legion/SPEC.md"
+		if Work.exists!(written) {
+			Work.write!("${spec_dir}/SPEC.md", Work.read!(written)?)?
+		}
+		Ok(scouted.append(Ran({ id: it.id, role: "spec", round: it.round, ok: True, spent: got.spent })))
+	}
+
+	# ---- checks ----------------------------------------------------------
+
+	write_checks! : Work.Ctx, Pipeline.Item => Try(List(Journal.Entry), [WorkFailed(Str)])
+	write_checks! = |ctx, it| {
+		checkout = Work.scratch!(ctx, it, "checkwt")?
+		result = write_checks_in!(ctx, it, checkout)
+		Work.drop!(it, checkout)
+		result
+	}
+
+	write_checks_in! : Work.Ctx, Pipeline.Item, Str => Try(List(Journal.Entry), [WorkFailed(Str)])
+	write_checks_in! = |ctx, it, checkout| {
+		before = Work.check_files!(ctx, it)?
+		_ = Work.install_checks!(ctx, it, checkout, False)?
+		Work.share_spec!(ctx, it, checkout)?
+		n = count(it, "checker") + 1
+		got = Work.ask_for!(ctx, "checker", checkout, checker_task(it, !before.is_empty(), tests_only!(ctx, it)), Answers.checker_answer)?
+		report = Answers.checks_report(got.answer)
+		Work.write!("${Work.logs_dir(ctx, it)}/checker-${n.to_str()}.md", "${got.reply}\n\n---\n\n${report}")?
+		Work.write!("${Work.spec_dir(ctx, it)}/checks.md", report)?
+		ran = Ran({ id: it.id, role: "checker", round: it.round, ok: True, spent: got.spent })
+
+		status = Work.git!(checkout, ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames"])?
+		left = Answers.left_behind(status)
+		keep = if left.script left.files.append(".checks/check.sh") else left.files
+		refused = Work.collect_checks!(ctx, it, checkout, keep)?
+		var $problems = left.problems.concat(refused)
+		# The baseline: against the unbuilt code the checks must fail, or
+		# they test nothing the spec adds. Test-only work is the other way
+		# round: the tests are the work, and pin what the code does today.
+		if left.script {
+			git_reset!(checkout)?
+			baseline = Work.run_checks!(ctx, it, checkout, False)?
+			Work.write!("${Work.logs_dir(ctx, it)}/baseline-${n.to_str()}.txt", baseline.output)?
+			if tests_only!(ctx, it) {
+				if !baseline.passed {
+					$problems = $problems.append("- The tests fail on today's code. For test-only work they must pass: fix the tests, or, if they found a bug, say so in your answer and leave that test out.")
+				}
+			} else if baseline.passed {
+				$problems = $problems.append("- The checks already pass on the unbuilt code, so they test nothing the spec adds.")
+			}
+		}
+		if $problems.is_empty() {
+			Ok([ran, Noted({ id: it.id, feedback: "" }), Fired({ id: it.id, trigger: "ready", note: "" })])
+		} else {
+			list = Str.join_with($problems, "\n")
+			Work.write!("${Work.spec_dir(ctx, it)}/problems.md", "${list}\n")?
+			feedback =
+				if comes_back(it, "invalid") {
+					"Before showing your checks to the human, legion checked them and found problems. Fix them:\n\n${list}"
+				} else {
+					""
+				}
+			Ok([ran, Noted({ id: it.id, feedback }), Fired({ id: it.id, trigger: "invalid", note: "" })])
+		}
+	}
+
+	## Put the checkout's tracked files back as committed (the check writer
+	## may not change them), keeping new files.
+	git_reset! : Str => Try({}, [WorkFailed(Str)])
+	git_reset! = |checkout| {
+		_ = Work.git!(checkout, ["checkout", "--", "."])?
+		Ok({})
+	}
+
+	## Whether the spec asks only for tests (the spec agent says so).
+	tests_only! : Work.Ctx, Pipeline.Item => Bool
+	tests_only! = |ctx, it| Work.read_or_empty!("${Work.spec_dir(ctx, it)}/kind.txt").trim() == "tests"
+
+	checker_task : Pipeline.Item, Bool, Bool -> Str
+	checker_task = |it, revising, tests| {
+		only = if tests "\n\nThis spec asks only for tests: the tests you write are the whole deliverable, and no builder runs after you. They must pass on the code as it is now; a test that fails because it found a bug goes in your answer's questions, not in the checks." else ""
+		again = if revising "\n\nChecks written for this item before are already in place here; revise them to fit the spec as it is now." else ""
+		notes =
+			it.decisions
+			.keep_if(|d| d.checkpoint == OnSpec and d.choice == Revise and d.reason != "")
+			.map(|d| "- ${d.reason}")
+		human =
+			if notes.is_empty() {
+				""
+			} else {
+				"\n\nThe human's notes on earlier versions of the spec and its checks (the spec has been revised for them):\n\n${Str.join_with(notes, "\n")}"
+			}
+		feedback = if it.feedback == "" "" else "\n\n${it.feedback}"
+		"Request:\n\n${it.request}\n\nThe spec is at .legion/SPEC.md; a scout's notes on the relevant code are at .legion/brief.md.\n\nYour working directory is a clean checkout of the repository at ${short(it.base)}. Write the checks here: test files at their paths in the repository, and .checks/check.sh. Run them with `bash .checks/check.sh` from here.${only}${again}${human}${feedback}"
+	}
+
+	# ---- build -----------------------------------------------------------
+
+	build! : Work.Ctx, Pipeline.Item => Try(List(Journal.Entry), [WorkFailed(Str)])
+	build! = |ctx, it| {
+		tree = Work.wt(ctx, it)
+		replaced = Work.install_checks!(ctx, it, tree, False)?
+		# Stage what is there, the approved checks included: git then shows
+		# the builder no change to a check file, which it could mistake for
+		# its own tampering and undo (as it did when revised checks met the
+		# old ones in the index).
+		Work.stage!(ctx, it)?
+		Work.share_spec!(ctx, it, tree)?
+		# Test-only work: the check writer's tests are the work, now in the
+		# worktree; there is nothing for a builder to do.
+		if tests_only!(ctx, it) and it.round == 1 and it.feedback == "" {
+			goal = Answers.goal(Work.read_or_empty!("${Work.spec_dir(ctx, it)}/SPEC.md"))
+			subject = if goal != "" "Add tests: ${goal}" else "Add tests: ${it.request}"
+			Work.write!("${Work.logs_dir(ctx, it)}/builder-${it.round.to_str()}-report.md", "No builder ran: the spec asks only for tests, and the check writer's tests are the work.\n\nCommit: ${subject}\n")?
+			return Ok([Noted({ id: it.id, feedback: "" }), Fired({ id: it.id, trigger: "built", note: "" })])
+		}
+		later = if it.round > 1 "\n\nThis is round ${it.round.to_str()}. The worktree holds the previous round's work, staged; continue from it." else ""
+		revised = if it.round > 1 and !replaced.is_empty() "\n\nThe checks were revised since your last round; legion has put the approved versions in place (and staged them): ${Str.join_with(replaced, ", ")}. Do not restore older versions." else ""
+		feedback = if it.feedback == "" "" else "\n\n${it.feedback}"
+		task = "Implement the spec at .legion/SPEC.md.\n\nAcceptance checks: run `bash .checks/check.sh` from the repository root (your working directory). The checks' test files and that script are already in place; do not change them. A scout's notes on the relevant code are in .legion/brief.md.\n\nEnd your reply with a line `Commit: <subject>`: the subject line for the commit of this work.${later}${revised}${feedback}"
+		built = Work.ask!(ctx, "builder", tree, task)?
+		reply = built.reply
+		# Its report stays in logs/, which the verifier and reviewer never see.
+		Work.write!("${Work.logs_dir(ctx, it)}/builder-${it.round.to_str()}-report.md", reply)?
+		Ok([
+			Ran({ id: it.id, role: "builder", round: it.round, ok: True, spent: built.spent }),
+			Noted({ id: it.id, feedback: "" }),
+			Fired({ id: it.id, trigger: "built", note: "" }),
+		])
+	}
+
+	# ---- verify ----------------------------------------------------------
+
+	verify! : Work.Ctx, Pipeline.Item => Try(List(Journal.Entry), [WorkFailed(Str)])
+	verify! = |ctx, it| {
+		tree = Work.wt(ctx, it)
+		round = it.round.to_str()
+		checks = Work.run_checks!(ctx, it, tree, True)?
+		Work.write!("${Work.logs_dir(ctx, it)}/checks-${round}.txt", checks.output)?
+		Work.place!(tree, "${Work.logs_dir(ctx, it)}/checks-${round}.txt", ".legion/checks-${round}.txt")?
+		checked = Checked({ id: it.id, gate: False, round: it.round, passed: checks.passed, tampered: !checks.tampered.is_empty() })
+
+		diff = Work.diff!(ctx, it)?
+		Work.write!("${Work.dir(ctx, it)}/review/diff-${round}.patch", diff)?
+		Work.place!(tree, "${Work.dir(ctx, it)}/review/diff-${round}.patch", ".legion/diff-${round}.patch")?
+		Work.share_spec!(ctx, it, tree)?
+
+		tampered = if checks.tampered.is_empty() "" else "\n\nThe builder changed or deleted these check files (legion restored them): ${Str.join_with(checks.tampered, ", ")}"
+		task = "Spec: .legion/SPEC.md\nDiff against the base commit: .legion/diff-${round}.patch\nAcceptance checks ${pass_fail(checks.passed)}; output: .legion/checks-${round}.txt${tampered}"
+		# In plan mode: it cannot change the work it judges.
+		got = Work.ask_for!(ctx, "verifier", tree, task, Answers.verifier_answer)?
+		v = Answers.verdict(got.answer)
+		said = Answers.verdict_text(v)
+		Work.write!("${Work.logs_dir(ctx, it)}/verifier-${round}.md", "${got.reply}\n\n---\n\n${said}")?
+		Work.write!("${Work.logs_dir(ctx, it)}/verifier-${round}.json", answer_json(got.answer))?
+		ran = Ran({ id: it.id, role: "verifier", round: it.round, ok: True, spent: got.spent })
+		judged = Judged({ id: it.id, node: it.state, round: it.round, pass: v.pass })
+		head = [ran, checked, judged]
+
+		if v.checks_defective {
+			# Broken checks are their writer's to fix; more builder rounds
+			# cannot help.
+			feedback =
+				if leads_to_kind(it, "checks_defective", WriteChecks) {
+					"While verifying build round ${round}, the verifier found your checks themselves defective. Fix them.\n\nThe verifier's verdict:\n\n${said}"
+				} else {
+					""
+				}
+			Ok(head.concat([Noted({ id: it.id, feedback }), Fired({ id: it.id, trigger: "checks_defective", note: v.summary })]))
+		} else if checks.passed and checks.tampered.is_empty() and v.pass {
+			Ok(head.append(Fired({ id: it.id, trigger: "passed", note: "" })))
+		} else if !leads_to_kind(it, "failed", Build) {
+			Ok(head.append(Fired({ id: it.id, trigger: "failed", note: v.summary })))
+		} else {
+			# Another round, on its own: the human is asked only once the
+			# work passes or the rounds run out.
+			you_tampered = if checks.tampered.is_empty() "" else "You changed check files, which is not allowed: ${Str.join_with(checks.tampered, ", ")}\n"
+			feedback = "The previous round did not pass verification.\n\nAcceptance checks: ${pass_fail(checks.passed)} (output: .legion/checks-${round}.txt)\n${you_tampered}\nThe verifier's verdict:\n\n${said}"
+			Ok(head.concat([Noted({ id: it.id, feedback }), Fired({ id: it.id, trigger: "failed", note: v.summary })]))
+		}
+	}
+
+	# ---- final review ----------------------------------------------------
+
+	review! : Work.Ctx, Pipeline.Item => Try(List(Journal.Entry), [WorkFailed(Str)])
+	review! = |ctx, it| {
+		tree = Work.wt(ctx, it)
+		round = it.round.to_str()
+		spec = Work.read_or_empty!("${Work.spec_dir(ctx, it)}/SPEC.md")
+		diff = Work.read_or_empty!("${Work.dir(ctx, it)}/review/diff-${round}.patch")
+		max = 60_000
+		shown = if diff.count_utf8_bytes() > max "${Str.from_utf8(diff.to_utf8().take_first(max)) ?? ""}\n[… cut; the whole diff is at .legion/diff-${round}.patch]\n" else diff
+		status = review_status(it)
+		task = "The human's original request:\n\n${it.request}\n\n---\n\nThe approved spec:\n\n${spec}\n\n---\n\n${status}\n\nThe diff against the base commit:\n\n```diff\n${shown}\n```"
+		got = Work.ask_for!(ctx, "reviewer", tree, task, Answers.reviewer_answer)?
+		v = Answers.verdict(got.answer)
+		said = Answers.verdict_text(v)
+		Work.write!("${Work.logs_dir(ctx, it)}/reviewer-${round}.md", "${got.reply}\n\n---\n\n${said}")?
+		Work.write!("${Work.logs_dir(ctx, it)}/reviewer-${round}.json", answer_json(got.answer))?
+		head = [
+			Ran({ id: it.id, role: "reviewer", round: it.round, ok: True, spent: got.spent }),
+			Judged({ id: it.id, node: it.state, round: it.round, pass: v.pass }),
+		]
+		if v.pass {
+			Ok(head.append(Fired({ id: it.id, trigger: "passed", note: "" })))
+		} else if leads_to_kind(it, "failed", Build) {
+			feedback = "The work passed its checks, but the final reviewer, who compared it with the human's original request, did not accept it.\n\nThe reviewer's verdict:\n\n${said}"
+			Ok(head.concat([Noted({ id: it.id, feedback }), Fired({ id: it.id, trigger: "failed", note: v.summary })]))
+		} else {
+			Ok(head.append(Fired({ id: it.id, trigger: "failed", note: v.summary })))
+		}
+	}
+
+	## Where the round stands, for the final reviewer: a review a human asked
+	## for comes on work that has not passed, with the human's reasoning.
+	review_status : Pipeline.Item -> Str
+	review_status = |it|
+		match it.decisions.last() {
+			Ok(d) if Pipeline.review_asked(it) => {
+				failing = Pipeline.readiness(it).keep_if(|p| !p.starts_with("no "))
+				what = if failing.is_empty() "nothing legion checks" else Str.join_with(failing, "; ")
+				why = if d.reason == "" "The human gave no reasoning." else "The human's reasoning:\n\n${d.reason}"
+				"This round has not passed everything: ${what}. The human is weighing accepting it anyway and asked for your review first. Judge whether the work meets the original request despite that. Weigh the human's reasoning, and say plainly where it is wrong.\n\n${why}"
+			}
+			_ => "The acceptance checks pass, and so did the verifier."
+		}
+
+	# ---- helpers ---------------------------------------------------------
+
+	## A judge's answer as saved for the pages ("" when it gave none).
+	answer_json : Try(JsonValue, [NoAnswer(Str)]) -> Str
+	answer_json = |answer|
+		match answer {
+			Ok(j) => j.encode()
+			Err(_) => ""
+		}
+
+	## Whether an outcome would bring the item back to the step it is at
+	## (another try), so its feedback is for the same agent.
+	comes_back : Pipeline.Item, Str -> Bool
+	comes_back = |it, outcome|
+		match Pipeline.leads_to(it, outcome) {
+			Ok(n) => n.name == it.state
+			Err(_) => False
+		}
+
+	## Whether an outcome would lead to a step of this kind now.
+	leads_to_kind : Pipeline.Item, Str, Workflow.Kind -> Bool
+	leads_to_kind = |it, outcome, k|
+		match Pipeline.leads_to(it, outcome) {
+			Ok(n) => n.kind == k
+			Err(_) => False
+		}
+
+	count : Pipeline.Item, Str -> U64
+	count = |it, role| it.runs.count_if(|r| r.role == role)
+
+	pass_fail : Bool -> Str
+	pass_fail = |ok| if ok "pass" else "fail"
+
+	short : Str -> Str
+	short = |sha| Str.from_utf8(sha.to_utf8().take_first(12)) ?? sha
+}
