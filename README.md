@@ -350,3 +350,7 @@ Where it differs from legion:
 - Pure-Roc orchestration patterns: judge, vote, retry with feedback, budgets.
 - Which agent started which: a parent on `spawn!`, drawn as a tree in the viewer.
 - A run index page listing `runs/`.
+
+## License
+
+MIT, like malachi: see [LICENSE](LICENSE). The vendored viewer assets keep their own licenses (see `viewer/assets/README.md`).
