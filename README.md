@@ -330,7 +330,7 @@ leaves empty keeps legion's defaults (a profile with no model anywhere uses
 without them gets them.
 Roles keep their tools and read-only workspaces whatever the profile.
 
-The pages: **Profiles** (`/profiles`) edits them, the model as a provider
+The pages: **Agent Profiles** (`/profiles`) edits them, the model as a provider
 then a box offering that provider's models from malachi's list as you
 type (saved as `provider/model`; a text box until the list comes), and shows which workflow steps use each; **Workflows** (`/workflows/<name>`) draws the
 workflow first, with Graphviz in the browser (agent steps naming any

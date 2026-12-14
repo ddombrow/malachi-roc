@@ -333,7 +333,7 @@ Site := [].{
 			Viewer.publish!("/items/${it.id}", "${Pages.title_of(it.request)} · ${Pages.title(model)}", Pages.item(model, it, files, doing))
 		}
 		profiles = profiles!(home).map_err(|SiteFailed(why)| why)
-		Viewer.publish!("/profiles", "Profiles · ${title}", Pages.profiles_page(model, profiles, { models: Agent.models!({}), fallback }, doing))
+		Viewer.publish!("/profiles", "Agent Profiles · ${title}", Pages.profiles_page(model, profiles, { models: Agent.models!({}), fallback }, doing))
 		Viewer.publish!("/workflows", "Workflows · ${title}", Pages.workflows_page(model, doing))
 		for def in Legion.workflows(model) {
 			Viewer.publish!("/workflows/${def.name}", "${def.name} · ${title}", Pages.workflow_page(model, def, profiles, doing))

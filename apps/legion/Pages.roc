@@ -668,7 +668,7 @@ Pages := [].{
 				}
 				Err(why) => H.div([H.class("problem")], [H.b([], [H.text("profiles.json cannot be used: ")]), H.text(why), H.text(". Fix the file; until then, steps fail rather than guess.")])
 			}
-		frame(model, None, "", doing, H.div([H.id("profiles")], [H.h2([], [H.text("Agent profiles")]), intro, body, model_lists(models)]))
+		frame(model, None, "", doing, H.div([H.id("profiles")], [H.h2([], [H.text("Agent Profiles")]), intro, body, model_lists(models)]))
 	}
 
 	## What each empty field of a profile stands for: for default, legion's
@@ -862,7 +862,7 @@ Pages := [].{
 				H.h2([], [H.text("Steps")]),
 				H.table([], [H.tr([], ["step", "kind", "agents", "profile"].map(|h| H.th([], [H.text(h)])))].concat($rows)),
 				H.div([H.class("actions")], [
-					H.span([H.class("hint")], [H.text("Saving makes a new version; items already started keep theirs. "), H.a([H.href("/profiles")], [H.text("Edit profiles")])]),
+					H.span([H.class("hint")], [H.text("Saving makes a new version; items already started keep theirs. "), H.a([H.href("/profiles")], [H.text("Edit agent profiles")])]),
 					H.button([H.class("primary"), D.on_click(D.post(["act", "workflow", def.name, def.version.to_str()]))], [H.text("Save")]),
 				]),
 			]),
@@ -920,7 +920,7 @@ Pages := [].{
 				switch,
 				H.nav([H.class("side-nav")], [
 					H.a([H.href("/workflows")], [H.text("Workflows")]),
-					H.a([H.href("/profiles")], [H.text("Profiles")]),
+					H.a([H.href("/profiles")], [H.text("Agent Profiles")]),
 				]),
 				now(doing),
 				H.h2([H.class("list-head")], [H.text(heading)]),
