@@ -281,4 +281,8 @@ input[type=checkbox], input[type=radio] { width: 18px; height: 18px; margin: 0; 
 .s-paused { color: var(--warn); }
 .gate .hint { margin: 0 0 10px; }
 .gate-row { display: flex; gap: 8px; align-items: center; }
-.gate-row input { flex: 1 1 auto; margin: 0; min-width: 0; }
+/* A button beside a text input: the same 34px box, label centred, and no stray input margin. */
+button:not(.small) { height: 34px; display: inline-flex; align-items: center; justify-content: center; line-height: 1; white-space: nowrap; }
+.actions > input, .gate-row > input, .main .actions > input.mono, .main .gate-row > input.mono { margin: 0; flex: 1 1 auto; min-width: 0; }
+/* An item's pills (its step, and failed or paused) share one cell: stacked in the sidebar. */
+.items .pills { display: flex; flex-direction: column; align-items: flex-start; gap: 3px; }

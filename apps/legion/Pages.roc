@@ -997,7 +997,7 @@ Pages := [].{
 
 	pills : Pipeline.Item -> H.Html
 	pills = |it|
-		H.many([
+		H.span([H.class("pills")], [
 			state_pill(it, Workflow.title(Pipeline.here(it))),
 			H.when(Pipeline.failed(it), H.many([H.text(" "), if Pipeline.paused(it) H.span([H.class("state s-paused")], [H.text("paused")]) else H.span([H.class("state s-failed")], [H.text("failed")])])),
 		])
