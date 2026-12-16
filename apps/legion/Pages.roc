@@ -182,16 +182,44 @@ Pages := [].{
 		])
 	}
 
-	## A work order in a repository legion has no items for yet.
-	new_project : Legion.Model, Doing -> Str
-	new_project = |model, doing| {
+	## A directory on legion's machine, for the new-project picker: its
+	## path, its parent ("" at the root), whether it is a git repository,
+	## and the directories in it.
+	Dir : { path : Str, parent : Str, repo : Bool, entries : List({ name : Str, path : Str, repo : Bool }) }
+
+	no_dir : Dir
+	no_dir = { path: "", parent: "", repo: False, entries: [] }
+
+	## A work order in a repository legion has no items for yet. The picker
+	## lists legion's machine's directories: a click puts one in the box and
+	## opens it (`Site` remembers where the picker is).
+	new_project : Legion.Model, Dir, Doing -> Str
+	new_project = |model, dir, doing| {
 		repo = D.signal("newrepo")
 		request = D.signal("newrequest${Legion.next_id(model)}")
 		post = D.post(["act", "new", request.name])
+		pick = |path| D.on_click("${D.ref(repo)} = ${JsonValue.quote(path)}; ${D.post(["act", "browse"])}")
+		entry = |e|
+			H.li([], [
+				H.button([H.class(if e.repo "dir repo" else "dir"), H.type("button"), pick(e.path)], [
+					H.span([H.class("name")], [H.text(e.name)]),
+					H.when(e.repo, H.span([H.class("kind")], [H.text("git")])),
+				]),
+			])
+		up = H.when(dir.parent != "", H.li([], [H.button([H.class("dir up"), H.type("button"), pick(dir.parent)], [H.span([H.class("name")], [H.text("..")])])]))
+		picker = H.when(dir.path != "", H.div([H.class("picker")], [
+			H.div([H.class("where")], [
+				H.span([H.class("mono")], [H.text(dir.path)]),
+				H.when(dir.repo, H.span([H.class("kind ok")], [H.text("git repository")])),
+			]),
+			H.ul([], [up].concat(dir.entries.map(entry))),
+			H.when(dir.entries.is_empty(), H.p([H.class("hint")], [H.text("No folders here.")])),
+		]))
 		form = H.section([H.class("workorder"), D.init_text(repo), D.init_text(request), D.init_text(flow_signal)], [
 			H.h2([], [H.text("New project")]),
-			H.p([H.class("in")], [H.text("A project is a git repository; its first work order starts it.")]),
-			H.input([H.class("mono"), D.bind(repo), H.placeholder("Repository path, such as ../some-repo (relative to where legion runs)")]),
+			H.p([H.class("in")], [H.text("A project is a git repository; its first work order starts it. Pick its folder below, or type its path.")]),
+			H.input([H.class("mono"), D.bind(repo), D.on("change", D.post(["act", "browse"])), H.placeholder("Repository path, such as ../some-repo (relative to where legion runs)")]),
+			picker,
 			flow_picker(model),
 			request_box(request, post, "${D.blank(request)} || ${D.blank(repo)}"),
 		])

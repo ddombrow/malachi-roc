@@ -127,7 +127,7 @@ Site := [].{
 				_ =>
 					match act!(home, a.action, signals) {
 						Ok(done) => {
-							Viewer.toast!(done.message, False)
+							if done.message != "" Viewer.toast!(done.message, False) else {}
 							if done.go != "" {
 								$goes = $goes.append((signals.text_of("tab"), done.go))
 							}
@@ -155,6 +155,7 @@ Site := [].{
 	act! : Str, Str, JsonValue => Try({ message : Str, go : Str }, Str)
 	act! = |home, action, signals|
 		match Str.split_on(action, "/") {
+			["browse"] => browse!(home, signals.text_of("newrepo").trim()).map_ok(|_| { message: "", go: "" })
 			["new", signal] => start!(home, signals.text_of("newrepo").trim(), signals.text_of(signal).trim(), flow_of(signals))
 			["newin", n, signal] =>
 				match load!(home) {
@@ -341,6 +342,57 @@ Site := [].{
 			}
 		}
 
+	## Open the new-project picker at `path` (relative to where legion
+	## runs), or at the directory holding it.
+	browse! : Str, Str => Try({}, Str)
+	browse! = |home, path| {
+		script = "p=$(realpath -e -- \"$1\" 2>/dev/null) || exit 1; [ -d \"$p\" ] || p=$(dirname -- \"$p\"); echo \"$p\""
+		match Cmd.exec!(Cmd.new("bash", ["-c", script, "legion", if path == "" "." else path])) {
+			Ok(dir) =>
+				match File.write!("${home}/browse", dir.trim()) {
+					Ok({}) => Ok({})
+					Err(_) => Err("cannot remember the picker's folder")
+				}
+			Err(_) => Err("There is no ${path} (paths are from where legion runs).")
+		}
+	}
+
+	## Where the new-project picker is: where it was last opened, else the
+	## directory holding the one legion runs in (repositories sit side by
+	## side), and what is in it.
+	dir! : Str => Pages.Dir
+	dir! = |home| {
+		saved = (File.read!("${home}/browse") ?? "").trim()
+		start = if saved != "" saved else ".."
+		script =
+			\\cd -- "$1" 2>/dev/null || cd .. || exit 1
+			\\pwd
+			\\[ "$PWD" = / ] && echo || dirname -- "$PWD"
+			\\[ -e .git ] && echo repo || echo dir
+			\\n=0
+			\\for d in */; do
+			\\  d=$(basename -- "$d"); [ -d "$d" ] || continue
+			\\  n=$((n+1)); [ $n -gt 300 ] && break
+			\\  if [ -e "$d/.git" ]; then echo "repo $d"; else echo "dir $d"; fi
+			\\done
+		match Cmd.exec!(Cmd.new("bash", ["-c", script, "legion", start])) {
+			Ok(out) =>
+				match Str.split_on(out, "\n") {
+					[path, parent, kind, .. as rest] => {
+						under = |name| if path == "/" "/${name}" else "${path}/${name}"
+						entries = rest.keep_oks(|line|
+							match Str.split_first(line, " ") {
+								Ok(p) => Ok({ name: p.after, path: under(p.after), repo: p.before == "repo" })
+								Err(_) => Err(Blank)
+							})
+						{ path, parent, repo: kind == "repo", entries }
+					}
+					_ => Pages.no_dir
+				}
+			Err(_) => Pages.no_dir
+		}
+	}
+
 	## The overview at "/", the new-project form at "/new", a page per
 	## project at "/projects/<n>" and per item at "/items/<id>".
 	publish! : Str, Str, Pages.Doing => Try({}, [SiteFailed(Str)])
@@ -348,7 +400,7 @@ Site := [].{
 		model = load!(home)?
 		title = Pages.title(model)
 		Viewer.publish!("/", title, Pages.overview(model, doing))
-		Viewer.publish!("/new", "New project · ${title}", Pages.new_project(model, doing))
+		Viewer.publish!("/new", "New project · ${title}", Pages.new_project(model, dir!(home), doing))
 		for p in Pages.projects(model) {
 			Viewer.publish!("/projects/${p.n.to_str()}", "${p.name} · ${title}", Pages.project(model, p, doing))
 		}

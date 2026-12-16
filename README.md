@@ -221,7 +221,9 @@ The pages follow legion's web UI (its layout and stylesheet, as
 `viewer/assets/site.css`): a sidebar with the project switcher and the
 work orders, and beside it the overview (`/`: a card per project, with
 what waits for you there), a project (`/projects/<n>`: its form for a new
-work order), the form for a new project (`/new`), or an item
+work order), the form for a new project (`/new`, with a picker for the folders on
+legion's machine, git repositories marked; it opens beside the directory
+legion runs in and remembers where it was in `.legion/browse`), or an item
 (`/items/<id>`): the checkpoint it waits at (approve, revise with a
 reason, reject, run the final review, retry after a failure), the
 verifier's and final reviewer's verdicts with their findings, the checks,

@@ -286,3 +286,17 @@ button:not(.small) { height: 34px; display: inline-flex; align-items: center; ju
 .actions > input, .gate-row > input, .main .actions > input.mono, .main .gate-row > input.mono { margin: 0; flex: 1 1 auto; min-width: 0; }
 /* An item's pills (its step, and failed or paused) share one cell: stacked in the sidebar. */
 .items .pills { display: flex; flex-direction: column; align-items: flex-start; gap: 3px; }
+/* The new-project folder picker. */
+.picker { margin: 8px 0 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); }
+.picker .where { display: flex; align-items: center; gap: 8px; padding: 7px 10px; border-bottom: 1px solid var(--line); font-size: 12.5px; }
+.picker .where .mono { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.picker .kind.ok { color: var(--ok); border-color: currentColor; }
+.picker ul { list-style: none; margin: 0; padding: 4px; max-height: 260px; overflow-y: auto; display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 2px; }
+.picker .hint { margin: 6px 10px; }
+.picker button.dir { width: 100%; height: 30px; min-height: 0; justify-content: flex-start; gap: 6px; padding: 0 8px; border-color: transparent; background: transparent; font-size: 13px; }
+.picker button.dir:hover { background: var(--panel); border-color: var(--line); }
+.picker button.dir .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; line-height: 1.4; }
+.picker button.dir .name::before { content: "▸ "; color: var(--muted); }
+.picker button.dir.up .name::before { content: ""; }
+.picker button.dir.repo .name { font-weight: 600; }
+.picker button.dir .kind { margin-left: auto; }
