@@ -349,7 +349,11 @@ the budget is spent; then it waits at a result review.
                  [--runs=3] [--min-gain=2] [--lock=PATHSPEC]... \
                  REPO "go test -run='^$' -bench=. ./..." Make parsing faster
 
-or the project page's **Chase a benchmark** form. legion reads the output
+or the project page's **Chase a benchmark** form. A running chase's
+budget, token cap, runs and smallest gain can be changed with
+`legion tune ID [--budget=5] [--tokens=N] [--runs=N] [--min-gain=2]`, or
+**Change the settings** on its page: a new `chase` entry, applied from the
+next attempt (the locked files stay as they were). legion reads the output
 of `go test -bench`, `cargo bench` (libtest and criterion) and `hyperfine`
 (`Bench.roc`); `--metric` picks a benchmark by name and/or a unit, and
 several results become their geometric mean. Units say which way is better

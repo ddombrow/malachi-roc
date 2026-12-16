@@ -84,6 +84,35 @@ Chases := [].{
 		}
 	}
 
+	## Changes to a running chase's settings: empty text keeps the setting.
+	Tune : { budget : Str, tokens : Str, runs : Str, min_gain : Str }
+
+	## The chase with the changes; legion applies them from its next attempt.
+	tune : Pipeline.Chase, Tune -> Try(Pipeline.Chase, Str)
+	tune = |c, t| {
+		keep = |text, now| if text.trim() == "" now.to_str() else text
+		changed = settings({
+			bench: c.bench,
+			metric: c.metric,
+			budget: if t.budget.trim() == "" (if c.budget_micros == 0 "" else Bench.fixed(c.budget_micros.to_f64() / 1_000_000.0, 6)) else t.budget,
+			tokens: keep(t.tokens, c.tokens),
+			runs: keep(t.runs, c.runs),
+			min_gain: if t.min_gain.trim() == "" Bench.fixed(c.min_gain_bp.to_f64() / 100.0, 2) else t.min_gain,
+			lock: [],
+		})?
+		# The lock stays as it was: the benchmark's files cannot be unlocked midway.
+		Ok({ ..changed, lock: c.lock })
+	}
+
+	## The settings a person can tune, as the form shows them.
+	tunable : Pipeline.Chase -> Tune
+	tunable = |c| {
+		budget: if c.budget_micros == 0 "" else Bench.fixed(c.budget_micros.to_f64() / 1_000_000.0, 2),
+		tokens: if c.tokens == 0 "" else c.tokens.to_str(),
+		runs: c.runs.to_str(),
+		min_gain: Bench.fixed(c.min_gain_bp.to_f64() / 100.0, 2),
+	}
+
 	## One line per attempt: "#3 kept 2310 (+3.8%): reuse the buffer".
 	lines : Pipeline.Item -> List(Str)
 	lines = |it| {
@@ -128,3 +157,11 @@ given = { bench: "go test -bench=. ./...", metric: "", budget: "", tokens: "", r
 expect Chases.settings({ ..given, budget: "5", lock: ["bench.sh"] }) == Ok({ bench: "go test -bench=. ./...", metric: "", budget_micros: 5_000_000, tokens: 0, runs: 3, min_gain_bp: 200, lock: [":(glob)**/*_test.go", "bench.sh"] })
 expect Chases.settings({ ..given, tokens: "2_000_000", min_gain: "0.5%", metric: "BenchmarkParse ns/op" }).map_ok(|c| (c.tokens, c.min_gain_bp, c.metric)) == Ok((2_000_000, 50, "BenchmarkParse ns/op"))
 expect Chases.settings(given).is_err() and Chases.settings({ ..given, bench: " ", budget: "1" }).is_err()
+
+running : Pipeline.Chase
+running = { bench: "just bench", metric: "", budget_micros: 5_000_000, tokens: 0, runs: 3, min_gain_bp: 500, lock: ["benches"] }
+expect Chases.tune(running, { budget: "", tokens: "", runs: "", min_gain: "2" }) == Ok({ ..running, min_gain_bp: 200 })
+expect Chases.tune(running, { budget: "8", tokens: "", runs: "5", min_gain: "" }) == Ok({ ..running, budget_micros: 8_000_000, runs: 5 })
+expect Chases.tune(running, { budget: "", tokens: "", runs: "0", min_gain: "" }).is_err()
+expect Chases.tune(running, { budget: "", tokens: "", runs: "", min_gain: "" }) == Ok(running)
+expect Chases.tunable(running) == { budget: "5", tokens: "", runs: "3", min_gain: "5" }

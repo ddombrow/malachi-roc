@@ -158,6 +158,27 @@ Site := [].{
 		match Str.split_on(action, "/") {
 			["add"] => add!(home, signals.text_of("newrepo").trim())
 			["browse"] => browse!(home, signals.text_of("newrepo").trim()).map_ok(|_| { message: "", go: "" })
+			["tune", id] => {
+				text = |name| signals.text_of("tune${name}${id}")
+				match load!(home) {
+					Err(SiteFailed(msg)) => Err(msg)
+					Ok(model) =>
+						match Legion.find(model, id) {
+							Err(Refused(why)) => Err(why)
+							Ok(it) =>
+								match Chases.tune(it.chase, { budget: text("budget"), tokens: text("tokens"), runs: text("runs"), min_gain: text("gain") }) {
+									Err(why) => Err(why)
+									Ok(chase) if chase == it.chase => Ok({ message: "Nothing changed.", go: "" })
+									Ok(chase) =>
+										match record!(home, [Chasing({ id, chase })]) {
+											Ok({}) => Ok({ message: "#${id}: the new settings apply from the next attempt.", go: "" })
+											Err(Refused(why)) => Err("#${id}: ${why}")
+											Err(SiteFailed(msg)) => Err(msg)
+										}
+								}
+						}
+				}
+			}
 			["chasein", n] => {
 				text = |name| signals.text_of("chase${name}${n}")
 				given = {

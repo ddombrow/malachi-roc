@@ -332,3 +332,6 @@ details.chase-form textarea { min-height: 70px; }
 .uncommitted { border: 1px solid var(--warn); border-left-width: 4px; background: var(--panel); border-radius: 8px; padding: 10px 14px; margin-bottom: 18px; font-size: 13px; }
 .uncommitted b { color: var(--warn); }
 .uncommitted .mono { font-size: 12px; }
+.chase .tune { margin-top: 12px; border-top: 1px solid var(--line); padding-top: 10px; }
+.chase .tune summary { cursor: pointer; font-size: 13px; color: var(--muted); }
+.chase .tune .fields { margin-top: 10px; }

@@ -493,3 +493,19 @@ fn uncommitted_changes_are_named_at_start() {
     let clean = World::new("clean", json!({}));
     assert!(!clean.legion(&["new", clean.repo.to_str().unwrap(), REQUEST]).contains("warning"));
 }
+
+/// A chase's settings change while it runs; the lock does not.
+#[test]
+fn a_chase_is_tuned_midway() {
+    let w = World::new("tune", json!({}));
+    let repo = w.repo.to_str().unwrap();
+    w.legion(&["chase", "--budget=5", "--min-gain=5", repo, "bash bench.sh", "Faster"]);
+    let shown = w.legion(&["show", "1"]);
+    assert!(shown.contains("settings: budget $5, token cap none, runs 3, smallest gain 5%"), "{shown}");
+    w.legion(&["tune", "1", "--min-gain=2", "--runs=5"]);
+    let shown = w.legion(&["show", "1"]);
+    assert!(shown.contains("settings: budget $5, token cap none, runs 5, smallest gain 2%"), "{shown}");
+    assert!(w.legion_ok(&["tune", "1", "--runs=0"], false).contains("runs is at least 1"));
+    w.legion(&["new", repo, REQUEST]);
+    assert!(w.legion_ok(&["tune", "2", "--min-gain=1"], false).contains("not chasing"));
+}

@@ -583,8 +583,33 @@ Pages := [].{
 					H.li([H.class(kind)], [H.text(line)])
 				}))),
 				H.when(!c.lock.is_empty(), H.p([H.class("hint")], [H.text("Locked: ${Str.join_with(c.lock, ", ")}")])),
+				H.when(!Pipeline.done(it), tune_form(it)),
 			])
 		}
+
+	## The chase's settings, to change while it runs (`Site` journals the
+	## change; it applies from the next attempt).
+	tune_form : Pipeline.Item -> H.Html
+	tune_form = |it| {
+		set = Chases.tunable(it.chase)
+		sig = |name| D.signal("tune${name}${it.id}")
+		field = |label, name, value, hint|
+			H.label([H.class("field")], [H.span([H.class("name")], [H.text(label)]), H.input([D.bind(sig(name)), H.value(value), H.placeholder(if value == "" "none" else value)]), H.span([H.class("hint")], [H.text(hint)])])
+		inits = [("budget", set.budget), ("tokens", set.tokens), ("runs", set.runs), ("gain", set.min_gain)].map(|(name, value)| D.init(sig(name), JsonValue.quote(value)))
+		H.details([H.class("tune"), D.preserve("open")].concat(inits), [
+			H.summary([], [H.text("Change the settings")]),
+			H.div([H.class("fields")], [
+				field("budget", "budget", set.budget, "USD for the whole chase"),
+				field("token cap", "tokens", set.tokens, "empty for none"),
+				field("runs", "runs", set.runs, "the median of this many"),
+				field("smallest gain", "gain", set.min_gain, "percent"),
+			]),
+			H.div([H.class("actions")], [
+				H.span([H.class("hint")], [H.text("They apply from the next attempt; attempts already measured keep their outcome.")]),
+				H.button([H.class("primary"), D.on_click(D.post(["act", "tune", it.id]))], [H.text("Save")]),
+			]),
+		])
+	}
 
 	## The measurements as an SVG: each attempt's number (kept ones filled),
 	## and the best so far as a step line.

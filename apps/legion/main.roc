@@ -37,6 +37,8 @@ usage =
 	\\  new [--workflow=W] REPO REQUEST    start an item for the git repository REPO (workflow build)
 	\\  chase [--budget=DOLLARS] [--tokens=N] [--metric=SEL] [--runs=3] [--min-gain=2] [--lock=PATHSPEC]... REPO BENCH GOAL
 	\\                                     chase a benchmark: attempts until the budget is spent; BENCH is the command
+	\\  tune ID [--budget=DOLLARS] [--tokens=N] [--runs=N] [--min-gain=PERCENT]
+	\\                                     change a running chase's settings, from its next attempt
 	\\                                     (go test -bench, cargo bench, hyperfine), SEL picks its number ("BenchmarkX ns/op")
 	\\  gate REPO [CMD|none]               show or set the repository's quality gate, run on each round's work
 	\\  workflow NAME FILE.dot             define a workflow, or its next version, from DOT
@@ -414,6 +416,18 @@ command = |model, args| {
 			Ok(Record(Checked({ id, gate: flags.contains("gate"), round: round_of(id)?, passed: outcome == "pass", tampered: flags.contains("tampered") })))
 		["verdict", id, node, outcome] => Ok(Record(Judged({ id, node, round: round_of(id)?, pass: outcome == "pass" })))
 		["commit", id] => Ok(Record(Committed({ id: id })))
+		["tune", id, .. as flags] if !flags.is_empty() => {
+			it = item(id)?
+			value = |name| flags.find_first(|f| f.starts_with("--${name}=")).map_ok(|f| f.drop_prefix("--${name}=")) ?? ""
+			if !Pipeline.chasing(it) {
+				Err(Usage("#${id} is not chasing a benchmark"))
+			} else {
+				match Chases.tune(it.chase, { budget: value("budget"), tokens: value("tokens"), runs: value("runs"), min_gain: value("min-gain") }) {
+					Ok(chase) => Ok(Record(Chasing({ id, chase })))
+					Err(why) => Err(Usage(why))
+				}
+			}
+		}
 		_ => Err(Usage("unknown command: ${Str.join_with(args, " ")}"))
 	}
 }
@@ -461,6 +475,8 @@ show! = |model, id|
 				}
 				if Pipeline.chasing(it) {
 					Stdout.line!("  chase: `${it.chase.bench}`${if it.chase.metric == "" "" else ", ${it.chase.metric}"}")?
+					t = Chases.tunable(it.chase)
+					Stdout.line!("  settings: budget ${if t.budget == "" "none" else "$${t.budget}"}, token cap ${if t.tokens == "" "none" else t.tokens}, runs ${t.runs}, smallest gain ${t.min_gain}%")?
 					match Chases.summary(it) {
 						Ok(c) => Stdout.line!("  best ${c.best} ${c.unit} (${c.gain} on ${c.baseline}), ${c.kept.to_str()} kept of ${c.attempts.to_str()} attempts; spent ${c.spent}")?
 						Err(NoBaseline) => {}
