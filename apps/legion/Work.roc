@@ -482,6 +482,25 @@ Work := [].{
 		Ok({})
 	}
 
+	## Drop any commit beyond the `kept` ones on the base: an attempt that
+	## legion committed but never finished measuring (it stopped midway).
+	## Whether it dropped any.
+	settle! : Ctx, Pipeline.Item, U64 => Try(Bool, [WorkFailed(Str)])
+	settle! = |ctx, it, kept| {
+		git_link_ok!(ctx, it)?
+		tree = wt(ctx, it)
+		count = U64.from_str(git!(tree, ["rev-list", "--count", "${it.base}..HEAD"])?.trim()) ?? kept
+		if count > kept {
+			_ = git!(tree, ["reset", "-q", "--hard", "HEAD~${(count - kept).to_str()}"])?
+			_ = git!(tree, ["clean", "-fdq", "--", ".", ":(exclude).legion"])?
+			Ok(True)
+		} else {
+			_ = git!(tree, ["reset", "-q", "--hard", "HEAD"])?
+			_ = git!(tree, ["clean", "-fdq", "--", ".", ":(exclude).legion"])?
+			Ok(False)
+		}
+	}
+
 	# ---- agents ----------------------------------------------------------
 
 	## What each role's agent may do; legion's registry. Every agent gets

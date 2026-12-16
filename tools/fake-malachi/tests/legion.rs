@@ -433,10 +433,11 @@ fn chase_keeps_only_real_improvements() {
     // The chaser heard the history.
     let fifth = w.task("chaser", 5);
     assert!(fifth.contains("Best so far, to beat: 900"), "{fifth}");
-    assert!(fifth.contains("attempt 1: kept 900: cache the parse"), "{fifth}");
-    assert!(fifth.contains("attempt 2: no gain 890: inline a helper"), "{fifth}");
+    assert!(fifth.contains("attempt 1: kept, 900 (+10%): cache the parse"), "{fifth}");
+    assert!(fifth.contains("attempt 2: no gain, 890 (+1.1%): inline a helper"), "{fifth}");
     assert!(fifth.contains("attempt 3: tampered: make the benchmark cheaper (changed locked bench.sh)"), "{fifth}");
     assert!(fifth.contains("attempt 4: gate failed: skip validation"), "{fifth}");
+    assert!(fifth.contains("Do not repeat an earlier idea"), "{fifth}");
 
     // Revise: chase on, with the budget again and the note for the chaser.
     w.legion(&["decide", "1", "revise", "try the allocator"]);
@@ -531,6 +532,14 @@ fn a_chase_stops_for_review() {
     assert!(shown.contains("stopped by you after 0 attempts"), "{shown}");
     assert!(w.legion_ok(&["stop", "1"], false).contains("not chasing now"));
 
+    // An attempt legion committed but never measured (it stopped midway)
+    // is dropped before the next one.
+    let wt = w.home.join("items/1/wt");
+    std::fs::write(wt.join("cost.txt"), "1\n").unwrap();
+    let git_wt = |args: &[&str]| assert!(Command::new("git").current_dir(&wt).args(args).status().unwrap().success());
+    git_wt(&["commit", "-qam", "unmeasured"]);
+    assert_eq!(w.git(&["log", "--format=%s", "main..legion/1"]).trim(), "unmeasured");
+
     // Revise sets it off again; stopped again, reject abandons it.
     w.legion(&["decide", "1", "revise", "keep", "going"]);
     w.legion(&["stop", "1"]);
@@ -538,6 +547,7 @@ fn a_chase_stops_for_review() {
     let shown = w.show();
     assert!(shown.contains("result_review (chase), round 2: waiting for a human"), "{shown}");
     assert!(shown.contains("#2 stopped by you"), "{shown}");
+    assert_eq!(w.git(&["log", "--format=%s", "main..legion/1"]).trim(), "");
     w.legion(&["decide", "1", "reject", "enough"]);
     w.run();
     assert!(w.show().contains("rejected"), "{}", w.show());

@@ -24,4 +24,7 @@ command, the number to beat, and every earlier attempt with its result.
 
 End your reply with two lines:
 `Idea: <one line: what you changed and why it should help>`
-`Commit: <the commit subject, if legion keeps it>`
+`Commit: <a one-line commit message describing your change>`
+
+such as `Commit: Avoid allocating a Vec<char> in the inline scanner's prefix checks`.
+legion uses it as the commit's message if it keeps the change.

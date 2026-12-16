@@ -113,6 +113,39 @@ Chases := [].{
 		min_gain: Bench.fixed(c.min_gain_bp.to_f64() / 100.0, 2),
 	}
 
+	## The earlier attempts, for the chaser: what each tried, what came of
+	## it, and its gain on the best at the time. A "no gain" that clears
+	## today's smallest gain (it was set lower since) is worth trying again.
+	history : Pipeline.Item -> List(Str)
+	history = |it| {
+		bar = it.chase.min_gain_bp.to_f64() / 100.0
+		var $best = 0.0
+		var $unit = ""
+		var $out = []
+		for m in it.measures {
+			v = F64.from_str(m.value) ?? 0.0
+			if m.status == "baseline" {
+				$best = v
+				$unit = m.note
+			} else if m.status != "stopped" {
+				idea = if m.note == "" "(nothing tried)" else m.note
+				line =
+					if m.value == "" {
+						"- attempt ${m.round.to_str()}: ${m.status}: ${idea}"
+					} else {
+						g = Bench.gain($best, v, $unit)
+						again = if m.status == "no gain" and g >= bar " (enough for today's ${Bench.fixed(bar, 2)}% bar: worth trying again)" else ""
+						"- attempt ${m.round.to_str()}: ${m.status}, ${Bench.show(v)} (${Bench.percent(g)})${again}: ${idea}"
+					}
+				$out = $out.append(line)
+				if m.status == "kept" {
+					$best = v
+				}
+			}
+		}
+		$out
+	}
+
 	## One line per attempt: "#3 kept 2310 (+3.8%): reuse the buffer".
 	lines : Pipeline.Item -> List(Str)
 	lines = |it| {
@@ -167,3 +200,22 @@ expect Chases.tune(running, { budget: "8", tokens: "", runs: "5", min_gain: "" }
 expect Chases.tune(running, { budget: "", tokens: "", runs: "0", min_gain: "" }).is_err()
 expect Chases.tune(running, { budget: "", tokens: "", runs: "", min_gain: "" }) == Ok(running)
 expect Chases.tunable(running) == { budget: "5", tokens: "", runs: "3", min_gain: "5" }
+
+expect {
+	it = {
+		..Pipeline.new("1", "x", Pipeline.new("", "", { name: "", version: 0, label: "", graph: [], nodes: [], edges: [], dot: "" }).flow),
+		chase: { ..Pipeline.no_chase, bench: "b", budget_micros: 5_000_000, min_gain_bp: 200 },
+		measures: [
+			{ round: 0, value: "1000", status: "baseline", note: "ns/op" },
+			{ round: 1, value: "900", status: "kept", note: "cache" },
+			{ round: 2, value: "870", status: "no gain", note: "skip checks" },
+			{ round: 3, value: "", status: "no change", note: "" },
+			{ round: 3, value: "", status: "stopped", note: "" },
+		],
+	}
+	Chases.history(it) == [
+		"- attempt 1: kept, 900 (+10%): cache",
+		"- attempt 2: no gain, 870 (+3.3%) (enough for today's 2% bar: worth trying again): skip checks",
+		"- attempt 3: no change: (nothing tried)",
+	]
+}

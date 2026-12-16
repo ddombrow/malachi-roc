@@ -348,6 +348,12 @@ Steps := [].{
 		log = "${Work.logs_dir(ctx, it)}/bench-${round}.txt"
 		measured = |value, status, note| Measured({ id: it.id, measure: { round: it.round, value, status, note } })
 		go_on = Fired({ id: it.id, trigger: "continue", note: "" })
+		# The branch holds the base and the kept attempts only: an attempt
+		# committed but never measured (legion stopped midway) goes.
+		if it.round > 0 {
+			_ = Work.settle!(ctx, it, it.measures.count_if(|m| m.status == "kept"))?
+			{}
+		} else {}
 		if it.round == 0 {
 			b = Work.run_bench!(ctx, tree, c)?
 			Work.write!(log, b.output)?
@@ -384,7 +390,12 @@ Steps := [].{
 			Work.write!("${Work.logs_dir(ctx, it)}/chaser-${round}.md", got.reply)?
 			ran = Ran({ id: it.id, role: "chaser", round: it.round, ok: True, spent: got.spent })
 			idea = said_line(got.reply, "Idea:")
-			subject = said_line(got.reply, "Commit:")
+			# A subject in brackets or angles is the chaser saying it has none.
+			subject =
+				match said_line(got.reply, "Commit:") {
+					s if s.starts_with("(") or s.starts_with("<") or s.starts_with("[") => ""
+					s => s
+				}
 			note = if idea != "" idea else subject
 			touched = Work.locked_changes!(ctx, it, c.lock)?
 			if !touched.is_empty() {
@@ -441,17 +452,11 @@ Steps := [].{
 		baseline = (it.measures.find_first(|m| m.status == "baseline").map_ok(|m| m.value)) ?? ""
 		follows = if c.metric == "" "its number" else c.metric
 		gain = Bench.fixed(c.min_gain_bp.to_f64() / 100.0, 2)
-		attempts =
-			it.measures
-				.keep_if(|m| m.status != "baseline")
-				.map(|m| {
-					at = if m.value == "" "" else " ${m.value}"
-					"- attempt ${m.round.to_str()}: ${m.status}${at}: ${m.note}"
-				})
+		attempts = Chases.history(it)
 		history = if attempts.is_empty() "None yet: this is the first." else Str.join_with(attempts.take_last(40), "\n")
 		locked = if c.lock.is_empty() "" else "\nLocked (never change these; git pathspecs): ${Str.join_with(c.lock, ", ")}"
 		feedback = if it.feedback == "" "" else "\n\n${it.feedback}"
-		"Goal: ${it.request}\n\nBenchmark: `${c.bench}`, run from the repository root. legion follows ${follows} (${unit}, ${direction} is better), the median of ${c.runs.to_str()} runs.\nBaseline: ${baseline}. Best so far, to beat: ${Bench.show(best)}. legion keeps a change only if it improves on that by at least ${gain}%.${locked}\n\nEarlier attempts:\n${history}\n\nThis is attempt ${it.round.to_str()}.${feedback}"
+		"Goal: ${it.request}\n\nBenchmark: `${c.bench}`, run from the repository root. legion follows ${follows} (${unit}, ${direction} is better), the median of ${c.runs.to_str()} runs.\nBaseline: ${baseline}. Best so far, to beat: ${Bench.show(best)}. legion keeps a change only if it improves on that by at least ${gain}%.${locked}\n\nEarlier attempts (each one's gain is on the best at the time):\n${history}\n\nDo not repeat an earlier idea, under the same or another name, unless you say what is different this time and why it should do better; an attempt marked worth trying again is the exception.\n\nThis is attempt ${it.round.to_str()}.${feedback}"
 	}
 
 	## The text after `label` on the reply's last line starting with it.
