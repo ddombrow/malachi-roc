@@ -509,3 +509,36 @@ fn a_chase_is_tuned_midway() {
     w.legion(&["new", repo, REQUEST]);
     assert!(w.legion_ok(&["tune", "2", "--min-gain=1"], false).contains("not chasing"));
 }
+
+/// Stopping a chase ends it at its next attempt, for the result review:
+/// approve keeps what improved, revise chases on, reject abandons it.
+#[test]
+fn a_chase_stops_for_review() {
+    let set_cost = |c: &str| json!({ "write": { "cost.txt": format!("{c}\n") }, "reply": format!("Idea: cost {c}\nCommit: cost {c}") });
+    let w = World::new("stop", json!({ "chaser": [set_cost("900"), set_cost("800")] }));
+    std::fs::write(w.repo.join("cost.txt"), "1000\n").unwrap();
+    std::fs::write(w.repo.join("bench.sh"), "echo \"BenchmarkWork-8   100   $(cat cost.txt) ns/op\"\n").unwrap();
+    w.git(&["add", "."]);
+    w.git(&["commit", "-q", "-m", "Bench"]);
+    let repo = w.repo.to_str().unwrap();
+    w.legion(&["gate", repo, "none"]);
+    w.legion(&["chase", "--budget=5", "--runs=1", repo, "bash bench.sh", "Cheaper"]);
+    w.legion(&["stop", "1"]);
+    assert!(w.legion_ok(&["stop", "1"], false).contains("already stopping"));
+    w.run();
+    let shown = w.show();
+    assert!(shown.contains("result_review (chase), round 1: waiting for a human"), "{shown}");
+    assert!(shown.contains("stopped by you after 0 attempts"), "{shown}");
+    assert!(w.legion_ok(&["stop", "1"], false).contains("not chasing now"));
+
+    // Revise sets it off again; stopped again, reject abandons it.
+    w.legion(&["decide", "1", "revise", "keep", "going"]);
+    w.legion(&["stop", "1"]);
+    w.run();
+    let shown = w.show();
+    assert!(shown.contains("result_review (chase), round 2: waiting for a human"), "{shown}");
+    assert!(shown.contains("#2 stopped by you"), "{shown}");
+    w.legion(&["decide", "1", "reject", "enough"]);
+    w.run();
+    assert!(w.show().contains("rejected"), "{}", w.show());
+}

@@ -118,6 +118,17 @@ Site := [].{
 					Err(_) => JsonValue.parse("{}") ?? return $stop
 				}
 			match Str.split_on(a.action, "/") {
+				["halt", id] =>
+					match halt!(home, id) {
+						Ok({}) =>
+							if id == doing.id and doing.agent != "" {
+								$stop = True
+								Viewer.toast!("Stopping #${id}: its chase ends now, for your review.", False)
+							} else {
+								Viewer.toast!("#${id} stops after its current measurement, for your review.", False)
+							}
+						Err(why) => Viewer.toast!(why, True)
+					}
 				["stop", id] =>
 					if id == doing.id and doing.agent != "" {
 						$stop = True
@@ -149,6 +160,27 @@ Site := [].{
 		}
 		$stop
 	}
+
+	## Ask a chase to stop: it ends at its next step, for the result review.
+	halt! : Str, Str => Try({}, Str)
+	halt! = |home, id|
+		match load!(home) {
+			Err(SiteFailed(msg)) => Err(msg)
+			Ok(model) =>
+				match Legion.find(model, id) {
+					Err(Refused(why)) => Err(why)
+					Ok(it) =>
+						match Pipeline.stoppable(it) {
+							Err(Refused(why)) => Err(why)
+							Ok({}) =>
+								match record!(home, [Measured({ id, measure: Pipeline.stop_measure(it) })]) {
+									Ok({}) => Ok({})
+									Err(Refused(why)) => Err("#${id}: ${why}")
+									Err(SiteFailed(msg)) => Err(msg)
+								}
+						}
+				}
+		}
 
 	## One action: what to tell the person and the page to send them to
 	## ("" to stay), or why it was refused. Starting a work order goes to

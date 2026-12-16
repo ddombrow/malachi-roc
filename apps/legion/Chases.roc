@@ -23,7 +23,7 @@ Chases := [].{
 			best: Bench.show(now),
 			gain: Bench.percent(Bench.gain(b, now, base.note)),
 			kept: it.measures.count_if(|m| m.status == "kept"),
-			attempts: it.measures.count_if(|m| m.status != "baseline"),
+			attempts: it.measures.count_if(|m| m.status != "baseline" and m.status != "stopped"),
 			spent: spent(it),
 		})
 	}
@@ -125,6 +125,8 @@ Chases := [].{
 				$best = v
 				$unit = m.note
 				$out = $out.append("baseline ${Bench.show(v)} ${m.note}")
+			} else if m.status == "stopped" {
+				$out = $out.append("#${m.round.to_str()} stopped by you")
 			} else {
 				vs = if m.value == "" "" else " ${Bench.show(v)} (${Bench.percent(Bench.gain($best, v, $unit))})"
 				$out = $out.append("#${m.round.to_str()} ${m.status}${vs}: ${m.note}")

@@ -330,12 +330,7 @@ Pipeline := [].{
 	## more (a revise at its result review gives it its budget again).
 	spent_since_decision : Item -> { cost_micros : U64, tokens : U64, attempts : U64 }
 	spent_since_decision = |it| {
-		# A retry after a failure, or an approval, is no new budget.
-		from =
-			match it.decisions.keep_if(|d| d.checkpoint == OnResult and d.choice == Revise).last() {
-				Ok(d) => d.round + 1
-				Err(_) => 0
-			}
+		from = chase_from(it)
 		var $cost = 0
 		var $tokens = 0
 		for r in it.runs {
@@ -344,7 +339,43 @@ Pipeline := [].{
 				$tokens = $tokens + r.spent.tokens
 			}
 		}
-		{ cost_micros: $cost, tokens: $tokens, attempts: it.measures.count_if(|m| m.round >= from and m.status != "baseline") }
+		{ cost_micros: $cost, tokens: $tokens, attempts: it.measures.count_if(|m| m.round >= from and m.status != "baseline" and m.status != "stopped") }
+	}
+
+	## Why a chase cannot be asked to stop now, if it cannot: it is not
+	## chasing, or it is finished, or it waits for you, or it is stopping.
+	stoppable : Item -> Try({}, [Refused(Str)])
+	stoppable = |it|
+		if !chasing(it) {
+			Err(Refused("#${it.id} is not chasing a benchmark"))
+		} else if done(it) or waiting(it) or failed(it) {
+			Err(Refused("#${it.id} is not chasing now"))
+		} else if stop_asked(it) {
+			Err(Refused("#${it.id} is already stopping"))
+		} else {
+			Ok({})
+		}
+
+	## The entry that asks a chase to stop.
+	stop_measure : Item -> Measure
+	stop_measure = |it| { round: it.round, value: "", status: "stopped", note: "" }
+
+	## The round the chase's current budget started at: after the last
+	## result review that sent it on (a retry after a failure, or an
+	## approval, is no new budget).
+	chase_from : Item -> U64
+	chase_from = |it|
+		match it.decisions.keep_if(|d| d.checkpoint == OnResult and d.choice == Revise).last() {
+			Ok(d) => d.round + 1
+			Err(_) => 0
+		}
+
+	## Whether someone asked the chase to stop (a `stopped` measure) since
+	## it last set off: it ends at its next attempt, for the result review.
+	stop_asked : Item -> Bool
+	stop_asked = |it| {
+		from = chase_from(it)
+		it.measures.any(|m| m.status == "stopped" and m.round >= from)
 	}
 
 	## Whether the chase's budget is spent: its dollars, or its tokens, or

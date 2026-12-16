@@ -573,8 +573,14 @@ Pages := [].{
 				}
 				$newest_first
 			}
+			stop =
+				match Pipeline.stoppable(it) {
+					Ok({}) => H.button([H.class("danger small"), H.title("End the chase after this attempt; you then keep what improved, chase on, or abandon it"), D.on_click(D.post(["act", "halt", it.id]))], [H.text("Stop chasing")])
+					Err(_) if Pipeline.stop_asked(it) and !Pipeline.waiting(it) and !Pipeline.done(it) => H.span([H.class("hint")], [H.text("Stopping…")])
+					Err(_) => H.none
+				}
 			H.section([H.class("chase")], [
-				H.h2([], [H.text("Benchmark chase")]),
+				H.div([H.class("chase-head")], [H.h2([], [H.text("Benchmark chase")]), stop]),
 				H.p([H.class("mono bench")], [H.text("$ ${c.bench}"), H.when(c.metric != "", H.span([H.class("hint")], [H.text("  following ${c.metric}")]))]),
 				standing,
 				H.raw(chart(it)),
@@ -615,18 +621,26 @@ Pages := [].{
 	## and the best so far as a step line.
 	chart : Pipeline.Item -> Str
 	chart = |it| {
-		points = it.measures.keep_oks(|m| F64.from_str(m.value).map_ok(|v| { x: m.round.to_f64(), v, kept: m.status == "kept" or m.status == "baseline" }))
+		points = it.measures.keep_oks(|m| F64.from_str(m.value).map_ok(|v| { x: m.round.to_f64(), v, kept: m.status == "kept" or m.status == "baseline", base: m.status == "baseline" }))
 		if points.len() < 2 {
 			""
 		} else {
-			w = 640.0
-			h = 150.0
-			pad = 14.0
-			left = 48.0
+			# Drawn at its own size, scaled as a whole: nothing stretches.
+			w = 880.0
+			h = 210.0
+			top = 26.0
+			bottom = 22.0
+			right = 16.0
+			left = 64.0
+			# The scale fits the attempts, not the baseline: a first big win
+			# would flatten every later, smaller one. A baseline beyond it
+			# shows at the top edge.
+			attempts = points.keep_if(|p| !p.base)
+			fitted = if attempts.is_empty() points else attempts
 			var $lo = 0.0
 			var $hi = 0.0
 			var $first = True
-			for p in points {
+			for p in fitted {
 				if $first or p.v < $lo {
 					$lo = p.v
 				}
@@ -635,24 +649,37 @@ Pages := [].{
 				}
 				$first = False
 			}
-			span = if $hi - $lo > 0.0 $hi - $lo else 1.0
+			margin = if $hi - $lo > 0.0 ($hi - $lo) * 0.1 else (if $hi > 0.0 $hi * 0.01 else 1.0)
+			lo = $lo - margin
+			hi = $hi + margin
+			span = hi - lo
 			last = it.round.to_f64()
 			xmax = if last > 0.0 last else 1.0
-			px = |x| left + (x / xmax) * (w - left - pad)
-			py = |v| pad + (1.0 - (v - $lo) / span) * (h - 2.0 * pad)
+			px = |x| left + (x / xmax) * (w - left - right)
+			py = |v| {
+				y = top + (1.0 - (v - lo) / span) * (h - top - bottom)
+				if y < top - 12.0 top - 12.0 else if y > h - bottom y else y
+			}
 			num = |f| Bench.fixed(if f < 0.0 0.0 else f, 1)
 			var $best_path = ""
 			var $dots = ""
+			var $ticks = ""
 			for p in points {
 				if p.kept {
 					$best_path = if $best_path == "" "M${num(px(p.x))},${num(py(p.v))}" else "${$best_path} H${num(px(p.x))} V${num(py(p.v))}"
 				}
-				class = if p.kept "kept" else "tried"
-				$dots = "${$dots}<circle class=\"${class}\" cx=\"${num(px(p.x))}\" cy=\"${num(py(p.v))}\" r=\"4\"><title>#${num(p.x)}: ${Bench.show(p.v)}</title></circle>"
+				class = if p.base "base" else if p.kept "kept" else "tried"
+				$dots = "${$dots}<circle class=\"${class}\" cx=\"${num(px(p.x))}\" cy=\"${num(py(p.v))}\" r=\"4.5\"><title>${if p.base "baseline" else "#${num(p.x)}"}: ${Bench.show(p.v)}</title></circle>"
+				$ticks = "${$ticks}<text class=\"x\" x=\"${num(px(p.x))}\" y=\"${num(h - 6.0)}\" text-anchor=\"middle\">${if p.base "base" else "#${Bench.fixed(p.x, 0)}"}</text>"
 			}
 			$best_path = "${$best_path} H${num(px(last))}"
-			labels = "<text x=\"2\" y=\"11\">${Bench.show($hi)}</text><text x=\"2\" y=\"${num(h - 3.0)}\">${Bench.show($lo)}</text>"
-			"<svg class=\"chase-chart\" viewBox=\"0 0 ${num(w)} ${num(h)}\" preserveAspectRatio=\"none\" role=\"img\" aria-label=\"benchmark by attempt\">${labels}<path class=\"best\" d=\"${$best_path}\"/>${$dots}</svg>"
+			baseline =
+				match points.find_first(|p| p.base) {
+					Ok(b) if b.v > hi or b.v < lo => "<text x=\"${num(left)}\" y=\"10\">baseline ${Bench.show(b.v)}, off the scale</text>"
+					_ => ""
+				}
+			grid = [hi - margin, lo + margin].map(|v| "<line class=\"grid\" x1=\"${num(left)}\" x2=\"${num(w - right)}\" y1=\"${num(py(v))}\" y2=\"${num(py(v))}\"/><text x=\"${num(left - 6.0)}\" y=\"${num(py(v) + 3.5)}\" text-anchor=\"end\">${Bench.show(v)}</text>")
+			"<svg class=\"chase-chart\" viewBox=\"0 0 ${num(w)} ${num(h)}\" role=\"img\" aria-label=\"benchmark by attempt\">${Str.join_with(grid, "")}${baseline}<path class=\"best\" d=\"${$best_path}\"/>${$dots}${$ticks}</svg>"
 		}
 	}
 

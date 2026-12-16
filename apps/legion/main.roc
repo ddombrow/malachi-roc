@@ -37,6 +37,7 @@ usage =
 	\\  new [--workflow=W] REPO REQUEST    start an item for the git repository REPO (workflow build)
 	\\  chase [--budget=DOLLARS] [--tokens=N] [--metric=SEL] [--runs=3] [--min-gain=2] [--lock=PATHSPEC]... REPO BENCH GOAL
 	\\                                     chase a benchmark: attempts until the budget is spent; BENCH is the command
+	\\  stop ID                            end a chase after its current attempt, for the result review
 	\\  tune ID [--budget=DOLLARS] [--tokens=N] [--runs=N] [--min-gain=PERCENT]
 	\\                                     change a running chase's settings, from its next attempt
 	\\                                     (go test -bench, cargo bench, hyperfine), SEL picks its number ("BenchmarkX ns/op")
@@ -416,6 +417,13 @@ command = |model, args| {
 			Ok(Record(Checked({ id, gate: flags.contains("gate"), round: round_of(id)?, passed: outcome == "pass", tampered: flags.contains("tampered") })))
 		["verdict", id, node, outcome] => Ok(Record(Judged({ id, node, round: round_of(id)?, pass: outcome == "pass" })))
 		["commit", id] => Ok(Record(Committed({ id: id })))
+		["stop", id] => {
+			it = item(id)?
+			match Pipeline.stoppable(it) {
+				Ok({}) => Ok(Record(Measured({ id, measure: Pipeline.stop_measure(it) })))
+				Err(Refused(why)) => Err(Usage(why))
+			}
+		}
 		["tune", id, .. as flags] if !flags.is_empty() => {
 			it = item(id)?
 			value = |name| flags.find_first(|f| f.starts_with("--${name}=")).map_ok(|f| f.drop_prefix("--${name}=")) ?? ""

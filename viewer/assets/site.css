@@ -307,10 +307,12 @@ section.chase .bench { margin: 0 0 8px; font-size: 12.5px; color: var(--muted); 
 .chase-sum { margin: 0 0 10px; }
 .chase-sum .gain { color: var(--muted); }
 .chase-sum .gain.up { color: var(--ok); font-weight: 600; }
-.chase-chart { width: 100%; height: 150px; display: block; margin-bottom: 10px; border-bottom: 1px solid var(--line); }
+.chase-chart { width: 100%; height: auto; max-height: 260px; display: block; margin-bottom: 10px; border-bottom: 1px solid var(--line); }
 .chase-chart text { font-size: 10px; fill: var(--muted); font-family: var(--mono); }
 .chase-chart .best { fill: none; stroke: var(--ok); stroke-width: 2; vector-effect: non-scaling-stroke; }
 .chase-chart circle.kept { fill: var(--ok); }
+.chase-chart circle.base { fill: var(--panel); stroke: var(--ok); stroke-width: 2; }
+.chase-chart .grid { stroke: var(--line); stroke-dasharray: 3 4; }
 .chase-chart circle.tried { fill: var(--panel); stroke: var(--muted); stroke-width: 1.5; vector-effect: non-scaling-stroke; }
 ul.attempts { list-style: none; margin: 0; padding: 0; font-family: var(--mono); font-size: 12px; max-height: 320px; overflow-y: auto; }
 ul.attempts li { padding: 3px 0 3px 10px; border-left: 3px solid var(--line); margin-bottom: 2px; }
@@ -335,3 +337,5 @@ details.chase-form textarea { min-height: 70px; }
 .chase .tune { margin-top: 12px; border-top: 1px solid var(--line); padding-top: 10px; }
 .chase .tune summary { cursor: pointer; font-size: 13px; color: var(--muted); }
 .chase .tune .fields { margin-top: 10px; }
+.chase .chase-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.chase .chase-head h2 { margin: 0; }

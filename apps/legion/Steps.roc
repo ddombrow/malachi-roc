@@ -357,6 +357,9 @@ Steps := [].{
 				Ok(v) => Ok([measured(Bench.fixed(v.value, 4), "baseline", v.unit), go_on])
 				Err(NoResult(why)) => Err(WorkFailed("legion cannot read the benchmark on the base commit: ${why}. Output: ${log}"))
 			}
+		} else if Pipeline.stop_asked(it) {
+			attempts = Pipeline.spent_since_decision(it).attempts
+			Ok([Fired({ id: it.id, trigger: "done", note: "stopped by you after ${attempts.to_str()} attempts, spent ${Chases.spent(it)}" })])
 		} else if Pipeline.budget_spent(it) {
 			attempts = Pipeline.spent_since_decision(it).attempts
 			Ok([Fired({ id: it.id, trigger: "done", note: "budget spent: ${Chases.spent(it)}, ${attempts.to_str()} attempts" })])
@@ -366,7 +369,18 @@ Steps := [].{
 					(Ok(b), Ok(base)) => (F64.from_str(b.value) ?? 0.0, base.note)
 					_ => return Err(WorkFailed("item ${it.id} has no baseline to beat"))
 				}
-			got = Work.ask!(ctx, "chaser", tree, chase_task(it, best, unit))?
+			got =
+				match Work.ask!(ctx, "chaser", tree, chase_task(it, best, unit)) {
+					Ok(g) => g
+					# Stopping the chaser stops the chase: its half-made change
+					# goes, and what was kept waits for the result review.
+					Err(WorkFailed(msg)) if msg.ends_with(Work.stopped_note) => {
+						Work.undo!(ctx, it)?
+						attempts = Pipeline.spent_since_decision(it).attempts
+						return Ok([measured("", "stopped", ""), Fired({ id: it.id, trigger: "done", note: "stopped by you after ${attempts.to_str()} attempts, spent ${Chases.spent(it)}" })])
+					}
+					Err(e) => return Err(e)
+				}
 			Work.write!("${Work.logs_dir(ctx, it)}/chaser-${round}.md", got.reply)?
 			ran = Ran({ id: it.id, role: "chaser", round: it.round, ok: True, spent: got.spent })
 			idea = said_line(got.reply, "Idea:")

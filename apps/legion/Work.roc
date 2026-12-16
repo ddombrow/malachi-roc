@@ -630,12 +630,14 @@ Work := [].{
 			var $waiting = True
 			while $waiting {
 				match agent.wait_for!(1000) {
+					# A stopped agent's run ends like any other, with what it said
+					# so far: it is still a stopped run.
 					Ok(text) => {
-						$result = Ok(text)
+						$result = if $stopped Err(RunFailed(stopped_note)) else Ok(text)
 						$waiting = False
 					}
 					Err(RunFailed(msg)) => {
-						$result = Err(RunFailed(if $stopped "stopped from its page" else msg))
+						$result = Err(RunFailed(if $stopped stopped_note else msg))
 						$waiting = False
 					}
 					Err(TimedOut) =>
@@ -648,6 +650,10 @@ Work := [].{
 			}
 			$result
 		}
+
+	## Why an agent's run failed when someone stopped it from its page.
+	stopped_note : Str
+	stopped_note = "stopped from its page"
 
 	## A role file's text without the provenance comment that opens it.
 	without_comment : Str -> Str
