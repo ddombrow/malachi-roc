@@ -351,9 +351,21 @@ the budget is spent; then it waits at a result review.
 
 or the project page's **Chase a benchmark** form. A running chase's
 budget, token cap, runs and smallest gain can be changed with
-`legion tune ID [--budget=5] [--tokens=N] [--runs=N] [--min-gain=2]`, or
+`legion tune ID [--budget=5] [--tokens=N] [--runs=N] [--min-gain=2] [--model=PROVIDER/MODEL|default]`, or
 **Change the settings** on its page: a new `chase` entry, applied from the
-next attempt (the locked files stay as they were). legion reads the output
+next attempt (the locked files stay as they were). The model is the
+chase's own, over the chaser's profile; `legion chase --model=` or the form
+picks it at the start, and what every model spent counts against the one
+budget.
+
+Steer a chase at any time from its page, or with
+`legion steer ID [--now] [--attempt=N|next] NOTE`. A note is for every
+attempt or for one; every later attempt is told all of them, and which each
+was for. It is read when an attempt starts, so a note given during one
+reaches the next; `--now` (**End attempt now and use it**) drops the attempt
+under way, whether its agent, the gate or the benchmark is running, and
+starts the next with the note. An attempt ended early is not judged, but
+what it spent counts. legion reads the output
 of `go test -bench`, `cargo bench` (libtest and criterion) and `hyperfine`
 (`Bench.roc`); `--metric` picks a benchmark by name and/or a unit, and
 several results become their geometric mean. Units say which way is better

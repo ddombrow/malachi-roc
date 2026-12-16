@@ -229,6 +229,20 @@ fn rpc(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// Run a command to its end, or until the run is aborted.
+fn until_aborted(cmd: &mut Command, aborted: &AtomicBool) -> std::io::Result<std::process::Output> {
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    while child.try_wait()?.is_none() {
+        if aborted.load(Ordering::SeqCst) {
+            child.kill()?;
+            let status = child.wait()?;
+            return Ok(std::process::Output { status, stdout: vec![], stderr: vec![] });
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    child.wait_with_output()
+}
+
 /// One run: the role's next step, as the events malachi would send.
 #[allow(clippy::too_many_arguments)]
 fn play(out: &Out, cwd: &str, role: &str, task: &str, wants_answer: bool, plan_mode: bool, args: &[String], aborted: &AtomicBool) {
@@ -280,7 +294,7 @@ fn play(out: &Out, cwd: &str, role: &str, task: &str, wants_answer: bool, plan_m
     let dir = Path::new(cwd);
 
     if let Some(command) = step["run"].as_str() {
-        let result = Command::new("bash").arg("-c").arg(command).current_dir(dir).stdin(Stdio::null()).output();
+        let result = until_aborted(Command::new("bash").arg("-c").arg(command).current_dir(dir), aborted);
         let (text, ok) = match result {
             Ok(o) => (format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)), o.status.success()),
             Err(e) => (e.to_string(), false),

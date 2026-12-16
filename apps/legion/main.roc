@@ -35,10 +35,13 @@ usage =
 	\\  show [ID]                          items, or one item's history
 	\\  add REPO                           add the git repository REPO as a project, with no work order yet
 	\\  new [--workflow=W] REPO REQUEST    start an item for the git repository REPO (workflow build)
-	\\  chase [--budget=DOLLARS] [--tokens=N] [--metric=SEL] [--runs=3] [--min-gain=2] [--lock=PATHSPEC]... REPO BENCH GOAL
+	\\  chase [--budget=DOLLARS] [--tokens=N] [--metric=SEL] [--runs=3] [--min-gain=2] [--lock=PATHSPEC]... [--model=PROVIDER/MODEL] REPO BENCH GOAL
 	\\                                     chase a benchmark: attempts until the budget is spent; BENCH is the command
 	\\  stop ID                            end a chase after its current attempt, for the result review
-	\\  tune ID [--budget=DOLLARS] [--tokens=N] [--runs=N] [--min-gain=PERCENT]
+	\\  steer ID [--now] [--attempt=N|next] NOTE
+	\\                                     a note for a chase's agents: for every attempt, or one; --now ends the attempt
+	\\                                     under way, so the next one starts with the note
+	\\  tune ID [--budget=DOLLARS] [--tokens=N] [--runs=N] [--min-gain=PERCENT] [--model=PROVIDER/MODEL|default]
 	\\                                     change a running chase's settings, from its next attempt
 	\\                                     (go test -bench, cargo bench, hyperfine), SEL picks its number ("BenchmarkX ns/op")
 	\\  gate REPO [CMD|none]               show or set the repository's quality gate, run on each round's work
@@ -285,12 +288,12 @@ drive! = |home, flags| {
 	var $going = True
 	while $going {
 		model = load!(home)?
-		ctx = { home, trees, model: model_name, gate: "", roles: "${home}/roles", agent_timeout_s: 1800, checks_timeout_s: 900, serving, doing: idle, profiles: [], node: Pipeline.here(Pipeline.new("", "", Workflow.build)) }
+		ctx = { home, trees, model: model_name, gate: "", roles: "${home}/roles", agent_timeout_s: 1800, checks_timeout_s: 900, serving, doing: idle, profiles: [], node: Pipeline.here(Pipeline.new("", "", Workflow.build)), chosen_model: "" }
 		match model.commits.first() {
 			Ok(c) => {
 				it = Legion.find(model, c.id)?
 				Stdout.line!("#${it.id}: committing on ${Work.branch(it)}")?
-				if serving Site.tick!(home, model_name, { id: it.id, what: "committing", agent: "" }) else {}
+				if serving Site.tick!(home, model_name, { ..idle, id: it.id, what: "committing" }) else {}
 				match Steps.commit!(ctx, it, { override: c.override, reason: c.reason }) {
 					Ok(entries) => record!(home, [at(it)].concat(entries))?
 					Err(WorkFailed(msg)) => {
@@ -311,7 +314,7 @@ drive! = |home, flags| {
 						match model.items.find_first(|it| Pipeline.next(it) == Step(it.state)) {
 							Ok(it) => {
 								Stdout.line!("#${it.id}: ${it.state}, round ${it.round.to_str()}")?
-								doing = { id: it.id, what: Workflow.title(Pipeline.here(it)), agent: "" }
+								doing = { ..idle, id: it.id, what: Workflow.title(Pipeline.here(it)) }
 								if serving Site.tick!(home, model_name, doing) else {}
 								# The step's results are journaled only if the item is still
 								# where the step started.
@@ -371,6 +374,7 @@ chase_of = |flags, bench| {
 		runs: value("runs"),
 		min_gain: value("min-gain"),
 		lock: flags.keep_if(|f| f.starts_with("--lock=")).map(|f| f.drop_prefix("--lock=")),
+		model: value("model"),
 	})
 }
 
@@ -396,8 +400,8 @@ gate_line = |repo, found|
 		"${repo}: quality gate `${found.cmd}` (from ${found.why}); change it with: legion gate ${repo} CMD|none"
 	}
 
-idle : { id : Str, what : Str, agent : Str }
-idle = { id: "", what: "", agent: "" }
+idle : Pages.Doing
+idle = Pages.idle
 
 command : Legion.Model, List(Str) -> Try([Show(Str), Record(Journal.Entry)], [Usage(Str)])
 command = |model, args| {
@@ -424,13 +428,24 @@ command = |model, args| {
 				Err(Refused(why)) => Err(Usage(why))
 			}
 		}
+		["steer", id, .. as given] => {
+			attempt = given.find_first(|a| a.starts_with("--attempt=")).map_ok(|a| a.drop_prefix("--attempt=")) ?? ""
+			note = Str.join_with(given.keep_if(|a| a != "--now" and !a.starts_with("--attempt=")), " ")
+			target =
+				match attempt {
+					"" => Every
+					"next" => Next
+					n => Attempt(U64.from_str(n).map_err(|_| Usage("--attempt is a number, or next"))?)
+				}
+			Ok(Record(Steered({ id, target, now: given.contains("--now"), note })))
+		}
 		["tune", id, .. as flags] if !flags.is_empty() => {
 			it = item(id)?
 			value = |name| flags.find_first(|f| f.starts_with("--${name}=")).map_ok(|f| f.drop_prefix("--${name}=")) ?? ""
 			if !Pipeline.chasing(it) {
 				Err(Usage("#${id} is not chasing a benchmark"))
 			} else {
-				match Chases.tune(it.chase, { budget: value("budget"), tokens: value("tokens"), runs: value("runs"), min_gain: value("min-gain") }) {
+				match Chases.tune(it.chase, { budget: value("budget"), tokens: value("tokens"), runs: value("runs"), min_gain: value("min-gain"), model: value("model") }) {
 					Ok(chase) => Ok(Record(Chasing({ id, chase })))
 					Err(why) => Err(Usage(why))
 				}
@@ -463,7 +478,10 @@ show! = |model, id|
 				if Pipeline.chasing(it) {
 					Stdout.line!("  chase: `${it.chase.bench}`${if it.chase.metric == "" "" else ", ${it.chase.metric}"}")?
 					t = Chases.tunable(it.chase)
-					Stdout.line!("  settings: budget ${if t.budget == "" "none" else "$${t.budget}"}, token cap ${if t.tokens == "" "none" else t.tokens}, runs ${t.runs}, smallest gain ${t.min_gain}%")?
+					Stdout.line!("  settings: budget ${if t.budget == "" "none" else "$${t.budget}"}, token cap ${if t.tokens == "" "none" else t.tokens}, runs ${t.runs}, smallest gain ${t.min_gain}%${if t.model == "" "" else ", model ${t.model}"}")?
+					for s in it.steers {
+						Stdout.line!("  note for ${Chases.steer_for(s)}: ${s.note}")?
+					}
 					match Chases.summary(it) {
 						Ok(c) => Stdout.line!("  best ${c.best} ${c.unit} (${c.gain} on ${c.baseline}), ${c.kept.to_str()} kept of ${c.attempts.to_str()} attempts; spent ${c.spent}")?
 						Err(NoBaseline) => {}

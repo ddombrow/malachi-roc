@@ -108,10 +108,33 @@ Site := [].{
 	## `tick!` while an agent works: whether someone asked, on the item's
 	## page, for it to stop.
 	watch! : Str, Str, Pages.Doing => Bool
-	watch! = |home, fallback, doing| {
+	watch! = |home, fallback, doing| answer!(home, fallback, doing, Viewer.actions!({}))
+
+	## `watch!` for while a command runs: the pages are published again only
+	## if someone did something, so a benchmark runs undisturbed.
+	glance! : Str, Str, Pages.Doing => {}
+	glance! = |home, fallback, doing| {
+		actions = Viewer.actions!({})
+		if !actions.is_empty() {
+			_ = answer!(home, fallback, doing, actions)
+			{}
+		} else {}
+	}
+
+	## Whether a steering note (from a page or `legion steer`) ends the
+	## attempt the item is at.
+	cut! : Str, Str => Bool
+	cut! = |home, id|
+		match load!(home) {
+			Ok(model) => (Legion.find(model, id).map_ok(Pipeline.cut_asked)) ?? False
+			Err(_) => False
+		}
+
+	answer! : Str, Str, Pages.Doing, List({ action : Str, signals : Str }) => Bool
+	answer! = |home, fallback, doing, actions| {
 		var $stop = False
 		var $goes = []
-		for a in Viewer.actions!({}) {
+		for a in actions {
 			signals =
 				match JsonValue.parse(a.signals) {
 					Ok(v) => v
@@ -161,6 +184,18 @@ Site := [].{
 		$stop
 	}
 
+	## What a steering note does, for the one who gave it; `it` is the item
+	## before it.
+	steered : Pipeline.Item, Bool -> Str
+	steered = |it, now| {
+		next = Pipeline.next_attempt(it).to_str()
+		if now and Pipeline.attempt_under_way(it) {
+			"#${it.id}: ending attempt ${it.round.to_str()}; attempt ${next} starts with your note."
+		} else {
+			"#${it.id}: noted; attempt ${next} is the first to read it."
+		}
+	}
+
 	## Ask a chase to stop: it ends at its next step, for the result review.
 	halt! : Str, Str => Try({}, Str)
 	halt! = |home, id|
@@ -190,6 +225,31 @@ Site := [].{
 		match Str.split_on(action, "/") {
 			["add"] => add!(home, signals.text_of("newrepo").trim())
 			["browse"] => browse!(home, signals.text_of("newrepo").trim()).map_ok(|_| { message: "", go: "" })
+			["steer", id, when, n] => {
+				text = |name| signals.text_of("steer${name}${id}")
+				target =
+					match text("for") {
+						"next" => Ok(Next)
+						"at" => U64.from_str(text("at").trim().drop_prefix("#")).map_ok(|which| Attempt(which)).map_err(|_| "which attempt is the note for? Give its number")
+						_ => Ok(Every)
+					}
+				match (target, load!(home)) {
+					(Err(why), _) => Err(why)
+					(_, Err(SiteFailed(msg))) => Err(msg)
+					(Ok(whom), Ok(model)) =>
+						match Legion.find(model, id) {
+							Err(Refused(why)) => Err(why)
+							Ok(it) => {
+								now = when == "now"
+								match record!(home, [Steered({ id, target: whom, now, note: signals.text_of("steernote${id}n${n}") })]) {
+									Ok({}) => Ok({ message: steered(it, now), go: "" })
+									Err(Refused(why)) => Err(why)
+									Err(SiteFailed(msg)) => Err(msg)
+								}
+							}
+						}
+				}
+			}
 			["tune", id] => {
 				text = |name| signals.text_of("tune${name}${id}")
 				match load!(home) {
@@ -198,7 +258,7 @@ Site := [].{
 						match Legion.find(model, id) {
 							Err(Refused(why)) => Err(why)
 							Ok(it) =>
-								match Chases.tune(it.chase, { budget: text("budget"), tokens: text("tokens"), runs: text("runs"), min_gain: text("gain") }) {
+								match Chases.tune(it.chase, { budget: text("budget"), tokens: text("tokens"), runs: text("runs"), min_gain: text("gain"), model: (if text("model").trim() == "" "default" else text("model")) }) {
 									Err(why) => Err(why)
 									Ok(chase) if chase == it.chase => Ok({ message: "Nothing changed.", go: "" })
 									Ok(chase) =>
@@ -221,6 +281,7 @@ Site := [].{
 					runs: "",
 					min_gain: text("gain"),
 					lock: Str.split_on(text("lock"), " ").keep_if(|l| l != ""),
+					model: text("model"),
 				}
 				match (Chases.settings(given), load!(home)) {
 					(Err(why), _) => Err(why)
@@ -521,17 +582,18 @@ Site := [].{
 	publish! = |home, fallback, doing| {
 		model = load!(home)?
 		title = Pages.title(model)
+		models = Agent.models!({})
 		Viewer.publish!("/", title, Pages.overview(model, doing))
 		Viewer.publish!("/new", "New project · ${title}", Pages.new_project(model, dir!(home), doing))
 		for p in Pages.projects(model) {
-			Viewer.publish!("/projects/${p.n.to_str()}", "${p.name} · ${title}", Pages.project(model, p, uncommitted!(p.repo), doing))
+			Viewer.publish!("/projects/${p.n.to_str()}", "${p.name} · ${title}", Pages.project(model, p, uncommitted!(p.repo), models, doing))
 		}
 		for it in model.items {
 			files = files!(home, it)
-			Viewer.publish!("/items/${it.id}", "${Pages.title_of(it.request)} · ${Pages.title(model)}", Pages.item(model, it, files, doing))
+			Viewer.publish!("/items/${it.id}", "${Pages.title_of(it.request)} · ${Pages.title(model)}", Pages.item(model, it, files, models, doing))
 		}
 		profiles = profiles!(home).map_err(|SiteFailed(why)| why)
-		Viewer.publish!("/profiles", "Agent Profiles · ${title}", Pages.profiles_page(model, profiles, { models: Agent.models!({}), fallback }, doing))
+		Viewer.publish!("/profiles", "Agent Profiles · ${title}", Pages.profiles_page(model, profiles, { models, fallback }, doing))
 		Viewer.publish!("/workflows", "Workflows · ${title}", Pages.workflows_page(model, doing))
 		for def in Legion.workflows(model) {
 			Viewer.publish!("/workflows/${def.name}", "${def.name} · ${title}", Pages.workflow_page(model, def, profiles, doing))

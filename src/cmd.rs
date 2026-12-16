@@ -1,10 +1,15 @@
 //! Programs run to completion for Roc's `Cmd`, optionally under malachi's
 //! sandbox (`malachi -exec`, malachi 0.24+).
 
+use std::collections::HashMap;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use tokio::process::Command;
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
 
 /// Each of stdout and stderr is cut to this many bytes.
 const MAX_OUTPUT: usize = 4 << 20;
@@ -33,7 +38,57 @@ const EXEC_CANNOT_RUN: i32 = 125;
 /// How much longer than the command's own timeout malachi gets to report it.
 const EXEC_GRACE: Duration = Duration::from_secs(30);
 
-pub async fn run(mut spec: Spec) -> Outcome {
+/// How long a cancelled program gets to stop after the interrupt.
+const CANCEL_GRACE: Duration = Duration::from_secs(5);
+
+/// A program running in the background (`start`).
+struct Job {
+    outcome: JoinHandle<Outcome>,
+    cancel: Option<oneshot::Sender<()>>,
+}
+
+static JOBS: Mutex<Option<HashMap<u64, Job>>> = Mutex::new(None);
+static NEXT_JOB: AtomicU64 = AtomicU64::new(1);
+
+/// Start a program in the background; call within the runtime.
+pub fn start(spec: Spec) -> u64 {
+    let id = NEXT_JOB.fetch_add(1, Ordering::Relaxed);
+    let (cancel, cancelled) = oneshot::channel();
+    let outcome = tokio::spawn(run_until(spec, cancelled));
+    JOBS.lock().unwrap().get_or_insert_with(HashMap::new).insert(id, Job { outcome, cancel: Some(cancel) });
+    id
+}
+
+/// Wait up to `timeout` for a started program; `None` while it runs.
+pub async fn wait(id: u64, timeout: Duration) -> Option<Outcome> {
+    let job = JOBS.lock().unwrap().as_mut().and_then(|jobs| jobs.remove(&id));
+    let Some(mut job) = job else {
+        return Some(Outcome::Failed("no such program is running".into()));
+    };
+    match tokio::time::timeout(timeout, &mut job.outcome).await {
+        Ok(Ok(outcome)) => Some(outcome),
+        Ok(Err(e)) => Some(Outcome::Failed(format!("waiting for a program: {e}"))),
+        Err(_) => {
+            JOBS.lock().unwrap().get_or_insert_with(HashMap::new).insert(id, job);
+            None
+        }
+    }
+}
+
+pub fn cancel(id: u64) {
+    let cancel = JOBS.lock().unwrap().as_mut().and_then(|jobs| jobs.get_mut(&id)).and_then(|job| job.cancel.take());
+    if let Some(cancel) = cancel {
+        let _ = cancel.send(());
+    }
+}
+
+pub async fn run(spec: Spec) -> Outcome {
+    // Nobody can cancel it: the sender lives as long as the run.
+    let (_cancel, cancelled) = oneshot::channel();
+    run_until(spec, cancelled).await
+}
+
+async fn run_until(mut spec: Spec, cancelled: oneshot::Receiver<()>) -> Outcome {
     if spec.sandbox && !spec.timeout.is_zero() {
         // malachi times the command out itself (and says so with 124);
         // this one only catches a malachi that hangs.
@@ -48,11 +103,28 @@ pub async fn run(mut spec: Spec) -> Outcome {
             return Outcome::Failed(format!("starting {what}: {e}"));
         }
     };
+    let pid = child.id();
     // Dropping the future on timeout drops the child, which kills it.
-    let waited = if spec.timeout.is_zero() {
-        Ok(child.wait_with_output().await)
-    } else {
-        tokio::time::timeout(spec.timeout, child.wait_with_output()).await
+    let output = child.wait_with_output();
+    let finished = async {
+        if spec.timeout.is_zero() {
+            Ok(output.await)
+        } else {
+            tokio::time::timeout(spec.timeout, output).await
+        }
+    };
+    tokio::pin!(finished);
+    let waited = tokio::select! {
+        waited = &mut finished => waited,
+        Ok(()) = cancelled => {
+            // An interrupt is what malachi -exec passes on to everything the
+            // command started; killing it would leave that running.
+            if let Some(pid) = pid {
+                unsafe { libc::kill(pid as libc::pid_t, libc::SIGINT) };
+            }
+            let _ = tokio::time::timeout(CANCEL_GRACE, &mut finished).await;
+            return Outcome::Failed("cancelled".into());
+        }
     };
     match waited {
         Err(_) => Outcome::TimedOut,
@@ -109,4 +181,31 @@ fn text(bytes: &[u8]) -> String {
         s.push_str("\n[… output cut]");
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bash(script: &str) -> Spec {
+        Spec { program: "bash".into(), args: vec!["-c".into(), script.into()], cwd: ".".into(), timeout: Duration::from_secs(20), sandbox: false, readable: vec![], network: false }
+    }
+
+    #[tokio::test]
+    async fn a_started_program_is_polled_and_cancelled() {
+        let id = start(bash("echo hi; exit 3"));
+        match wait(id, Duration::from_secs(10)).await {
+            Some(Outcome::Exited { code, stdout, .. }) => assert_eq!((code, stdout.as_str()), (3, "hi\n")),
+            _ => panic!("did not exit"),
+        }
+        assert!(matches!(wait(id, Duration::ZERO).await, Some(Outcome::Failed(_))));
+
+        let started = std::time::Instant::now();
+        let id = start(bash("exec sleep 15"));
+        assert!(wait(id, Duration::from_millis(200)).await.is_none());
+        cancel(id);
+        cancel(id);
+        assert!(matches!(wait(id, Duration::from_secs(10)).await, Some(Outcome::Failed(why)) if why == "cancelled"));
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
 }

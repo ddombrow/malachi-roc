@@ -32,6 +32,30 @@ Cmd := [].{
 			Failed(msg) => Err(CmdFailed(msg))
 		}
 
+	## Start it and return at once, to do other things while it runs.
+	start! : Spec => Job
+	start! = |spec| Job.(Host.cmd_start!(spec))
+
+	## A program started with `start!`.
+	Job := (U64).{
+
+		## Wait up to `ms` milliseconds for it to end. `Running` when it has
+		## not; otherwise as `run!`, and only once.
+		wait_for! : Job, U64 => Try(Output, [CmdFailed(Str), CmdTimedOut, Running])
+		wait_for! = |Job.(id), ms|
+			match Host.cmd_wait!(id, ms) {
+				Exited(out) => Ok(out)
+				TimedOut => Err(CmdTimedOut)
+				Failed(msg) => Err(CmdFailed(msg))
+				Running => Err(Running)
+			}
+
+		## Interrupt it (and, sandboxed, everything it started). Waiting for
+		## it then fails with "cancelled".
+		cancel! : Job => {}
+		cancel! = |Job.(id)| Host.cmd_cancel!(id)
+	}
+
 	## Run it and return its standard output; a non-zero exit is an error
 	## carrying the command and its standard error.
 	exec! : Spec => Try(Str, [CmdFailed(Str), CmdTimedOut])

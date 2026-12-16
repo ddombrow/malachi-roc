@@ -7,6 +7,17 @@ Host := [].{
 	## directory, reads home only under `readable` (and malachi's readable
 	## roots), and has no network unless `network`.
 	cmd_run! : { program : Str, args : List(Str), cwd : Str, timeout_s : U64, sandbox : Bool, readable : List(Str), network : Bool } => [Exited({ code : I32, stdout : Str, stderr : Str }), TimedOut, Failed(Str)]
+
+	## Start a program as `cmd_run!` would and return its id at once.
+	cmd_start! : { program : Str, args : List(Str), cwd : Str, timeout_s : U64, sandbox : Bool, readable : List(Str), network : Bool } => U64
+
+	## Wait up to `timeout_ms` for a started program: how it ended, or
+	## `Running`. Once it has ended its id is forgotten.
+	cmd_wait! : U64, U64 => [Exited({ code : I32, stdout : Str, stderr : Str }), TimedOut, Failed(Str), Running]
+
+	## Interrupt a started program, and all it started when sandboxed; its
+	## wait then says `Failed("cancelled")`.
+	cmd_cancel! : U64 => {}
 	clock_now_ms! : {} => U64
 	clock_sleep_ms! : U64 => {}
 		file_read! : Str => [Read(Str), Missing, Failed(Str)]

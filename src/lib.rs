@@ -278,18 +278,27 @@ pub extern "C" fn roc_agent_abort(id: u64) -> HostAgentAbortResult {
 
 // ---- Commands and the clock -------------------------------------------------
 
+/// The `cmd::Spec` in a hosted function's arguments, which it consumes
+/// (`cmd_run!`'s and `cmd_start!`'s are the same record, as two types).
+macro_rules! cmd_spec {
+    ($args:ident) => {{
+        let spec = cmd::Spec {
+            program: $args.program.as_str().to_string(),
+            args: $args.args.as_slice().iter().map(|s| s.as_str().to_string()).collect(),
+            cwd: $args.cwd.as_str().to_string(),
+            timeout: std::time::Duration::from_secs($args.timeout_s),
+            sandbox: $args.sandbox,
+            readable: $args.readable.as_slice().iter().map(|s| s.as_str().to_string()).collect(),
+            network: $args.network,
+        };
+        unsafe { $args.decref(roc_host()) };
+        spec
+    }};
+}
+
 #[no_mangle]
 pub extern "C" fn roc_cmd_run(args: HostCmdRunArgs) -> ExitedOrFailedOrTimedOut {
-    let spec = cmd::Spec {
-        program: args.program.as_str().to_string(),
-        args: args.args.as_slice().iter().map(|s| s.as_str().to_string()).collect(),
-        cwd: args.cwd.as_str().to_string(),
-        timeout: std::time::Duration::from_secs(args.timeout_s),
-        sandbox: args.sandbox,
-        readable: args.readable.as_slice().iter().map(|s| s.as_str().to_string()).collect(),
-        network: args.network,
-    };
-    unsafe { args.decref(roc_host()) };
+    let spec = cmd_spec!(args);
     match hub().block_on(cmd::run(spec)) {
         cmd::Outcome::Exited { code, stdout, stderr } => ExitedOrFailedOrTimedOut {
             payload: ExitedOrFailedOrTimedOutPayload {
@@ -303,6 +312,33 @@ pub extern "C" fn roc_cmd_run(args: HostCmdRunArgs) -> ExitedOrFailedOrTimedOut 
             tag: ExitedOrFailedOrTimedOutTag::Failed,
         },
     }
+}
+
+#[no_mangle]
+pub extern "C" fn roc_cmd_start(args: HostCmdStartArgs) -> u64 {
+    let spec = cmd_spec!(args);
+    hub().block_on(async { cmd::start(spec) })
+}
+
+#[no_mangle]
+pub extern "C" fn roc_cmd_wait(id: u64, timeout_ms: u64) -> ExitedOrFailedOrRunningOrTimedOut {
+    use ExitedOrFailedOrRunningOrTimedOutPayload as P;
+    use ExitedOrFailedOrRunningOrTimedOutTag as T;
+    let (payload, tag) = match hub().block_on(cmd::wait(id, std::time::Duration::from_millis(timeout_ms))) {
+        Some(cmd::Outcome::Exited { code, stdout, stderr }) => {
+            let out = AnonStructEd630ae9e00a1683 { code, stdout: roc_str(&stdout), stderr: roc_str(&stderr) };
+            (P { exited: ManuallyDrop::new(out) }, T::Exited)
+        }
+        Some(cmd::Outcome::TimedOut) => (P { timed_out: [] }, T::TimedOut),
+        Some(cmd::Outcome::Failed(msg)) => (P { failed: ManuallyDrop::new(roc_str(&msg)) }, T::Failed),
+        None => (P { running: [] }, T::Running),
+    };
+    ExitedOrFailedOrRunningOrTimedOut { payload, tag }
+}
+
+#[no_mangle]
+pub extern "C" fn roc_cmd_cancel(id: u64) {
+    cmd::cancel(id);
 }
 
 #[no_mangle]
@@ -514,7 +550,7 @@ fn build_args_list(args: &[String], roc_host: &RocHost) -> RocList<RocStr> {
 
 /// The process entry point. Arguments come from `argc`/`argv`, not
 /// `std::env::args()`, which musl leaves empty in a static binary.
-#[no_mangle]
+#[cfg_attr(not(test), no_mangle)]
 pub extern "C" fn main(argc: i32, argv: *const *const std::ffi::c_char) -> i32 {
     let args = (0..argc.max(0) as usize)
         .map(|i| {

@@ -36,16 +36,25 @@ Pipeline := [].{
 	## priced at nothing; 0: none), how many times each measurement runs, the
 	## smallest gain kept (in hundredths of a percent), and the git pathspecs
 	## locked against change. `bench` is "" for an item that chases nothing.
-	Chase : { bench : Str, metric : Str, budget_micros : U64, tokens : U64, runs : U64, min_gain_bp : U64, lock : List(Str) }
+	Chase : { bench : Str, metric : Str, budget_micros : U64, tokens : U64, runs : U64, min_gain_bp : U64, lock : List(Str), model : Str }
 
 	no_chase : Chase
-	no_chase = { bench: "", metric: "", budget_micros: 0, tokens: 0, runs: 3, min_gain_bp: 200, lock: [] }
+	no_chase = { bench: "", metric: "", budget_micros: 0, tokens: 0, runs: 3, min_gain_bp: 200, lock: [], model: "" }
 
 	## A chase's measurement: the baseline (round 0) or an attempt, its
 	## number as text ("" when there was none), what came of it (baseline,
 	## kept, no gain, gate failed, tampered, no change, no result) and the
 	## attempt's idea.
+	## `ended early` is an attempt cut short by a steering note.
 	Measure : { round : U64, value : Str, status : Str, note : Str }
+
+	## A person's note to a chase: which attempt it was given in, the one
+	## it is for (0: every attempt), and what it says. Every later attempt
+	## is told every note.
+	Steer : { given : U64, round : U64, note : Str }
+
+	## Which attempt a note is for, as it is given.
+	Target : [Every, Next, Attempt(U64)]
 
 	## A verify or judge step's verdict on a round, by the step's node.
 	Verdict : { node : Str, round : U64, pass : Bool }
@@ -84,6 +93,12 @@ Pipeline := [].{
 		verdicts : List(Verdict),
 		chase : Chase,
 		measures : List(Measure),
+		steers : List(Steer),
+		## The last attempt whose chaser was given its task (`Began`): it
+		## has read the notes so far.
+		began : U64,
+		## The attempt someone asked to end early (0: none).
+		cut : U64,
 		decisions : List(Decision),
 		transitions : List(Transition),
 	}
@@ -114,6 +129,9 @@ Pipeline := [].{
 		verdicts: [],
 		chase: no_chase,
 		measures: [],
+		steers: [],
+		began: 0,
+		cut: 0,
 		decisions: [],
 		transitions: [],
 	}
@@ -359,6 +377,42 @@ Pipeline := [].{
 	## The entry that asks a chase to stop.
 	stop_measure : Item -> Measure
 	stop_measure = |it| { round: it.round, value: "", status: "stopped", note: "" }
+
+	## Whether an attempt's chaser has its task and its result is not in.
+	attempt_under_way : Item -> Bool
+	attempt_under_way = |it| chasing(it) and it.round > 0 and it.began == it.round and !done(it) and !waiting(it) and !failed(it)
+
+	## The next attempt that will read the notes.
+	next_attempt : Item -> U64
+	next_attempt = |it| if it.round == 0 or waiting(it) or attempt_under_way(it) it.round + 1 else it.round
+
+	## Give the chase a note; `now` also ends the attempt under way, if one
+	## is, so the next one starts with the note.
+	steer : Item, Target, Bool, Str -> Try(Item, [Refused(Str)])
+	steer = |it, target, now, note| {
+		coming = next_attempt(it)
+		round =
+			match target {
+				Every => 0
+				Next => coming
+				Attempt(n) => n
+			}
+		if !chasing(it) {
+			Err(Refused("#${it.id} is not chasing a benchmark"))
+		} else if done(it) {
+			Err(Refused("#${it.id} is finished"))
+		} else if note.trim() == "" {
+			Err(Refused("a steering note needs some text"))
+		} else if target != Every and round < coming {
+			Err(Refused("attempt ${round.to_str()} has started already; the next is ${coming.to_str()}"))
+		} else {
+			Ok({ ..it, steers: it.steers.append({ given: it.round, round, note: note.trim() }), cut: if now and attempt_under_way(it) it.round else it.cut })
+		}
+	}
+
+	## Whether someone asked to end the attempt it is at.
+	cut_asked : Item -> Bool
+	cut_asked = |it| it.cut > 0 and it.cut == it.round
 
 	## The round the chase's current budget started at: after the last
 	## result review that sent it on (a retry after a failure, or an
@@ -736,4 +790,21 @@ expect {
 		Ok(Pipeline.readiness(gate_fails) == ["the quality gate fails"] and Pipeline.readiness(old_gate) == [])
 	}
 	go(Pipeline.new("a", "x", Workflow.build)) == Ok(True)
+}
+
+# A note is for every attempt or one; given with `now` while an attempt is
+# under way, it ends that attempt, and "next" is then the one after.
+expect {
+	chasing = { ..Pipeline.new("1", "x", Workflow.chase), chase: { ..Pipeline.no_chase, bench: "b" }, round: 3 }
+	check = || {
+		before = Pipeline.steer(chasing, Next, True, "go")?
+		ok1 = before.steers == [{ given: 3, round: 3, note: "go" }] and !Pipeline.cut_asked(before)
+		during = Pipeline.steer({ ..chasing, began: 3 }, Next, True, "go")?
+		ok2 = during.steers == [{ given: 3, round: 4, note: "go" }] and Pipeline.cut_asked(during)
+		general = Pipeline.steer({ ..chasing, began: 3 }, Every, False, "go")?
+		ok3 = general.steers == [{ given: 3, round: 0, note: "go" }] and !Pipeline.cut_asked(general)
+		ok4 = Pipeline.steer({ ..chasing, began: 3 }, Attempt(3), False, "go").is_err() and Pipeline.steer(chasing, Every, False, " ").is_err()
+		Ok(ok1 and ok2 and ok3 and ok4)
+	}
+	check() == Ok(True)
 }

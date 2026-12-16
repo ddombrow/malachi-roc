@@ -22,7 +22,12 @@ Pages := [].{
 
 	## What the driver is doing now, for the pages: the item and the step,
 	## or nothing; `agent`, the role whose agent is working, if one is.
-	Doing : { id : Str, what : Str, agent : Str }
+	## `spent` is what its agent has used so far, and `since_ms` when the work
+	## started (0: not shown).
+	Doing : { id : Str, what : Str, agent : Str, spent : Pipeline.Spent, since_ms : U64 }
+
+	idle : Doing
+	idle = { id: "", what: "", agent: "", spent: Pipeline.nothing_spent, since_ms: 0 }
 
 	## A verifier's or final reviewer's verdict, from its answer.
 	Judgement : {
@@ -170,8 +175,8 @@ Pages := [].{
 			H.text(". Commit what the work needs first."),
 		]))
 
-	project : Legion.Model, Project, List(Str), Doing -> Str
-	project = |model, p, dirty, doing| {
+	project : Legion.Model, Project, List(Str), Models, Doing -> Str
+	project = |model, p, dirty, models, doing| {
 		request = D.signal("newrequest${Legion.next_id(model)}")
 		post = D.post(["act", "newin", p.n.to_str(), request.name])
 		form = H.section([H.class("workorder"), D.init_text(request), D.init_text(flow_signal)], [
@@ -180,7 +185,7 @@ Pages := [].{
 			flow_picker(model),
 			request_box(request, post, D.blank(request)),
 		])
-		frame(model, Some(p), "", doing, H.many([uncommitted(dirty), form, chase_form(p, Legion.gate(model, p.repo) ?? ""), gate_form(model, p), waiting_you(model, p.items)]))
+		frame(model, Some(p), "", doing, H.many([uncommitted(dirty), form, chase_form(p, Legion.gate(model, p.repo) ?? "", models), gate_form(model, p), waiting_you(model, p.items)]))
 	}
 
 	## What legion runs as the gate now, said plainly.
@@ -193,13 +198,13 @@ Pages := [].{
 		}
 
 	## A work order that chases a benchmark (`Site` starts it from these).
-	chase_form : Project, Str -> H.Html
-	chase_form = |p, gate| {
+	chase_form : Project, Str, Models -> H.Html
+	chase_form = |p, gate, models| {
 		n = p.n.to_str()
 		sig = |name| D.signal("chase${name}${n}")
 		field = |label, control, hint| H.label([H.class("field")], [H.span([H.class("name")], [H.text(label)]), control, H.span([H.class("hint")], [H.text(hint)])])
 		input = |name, holder| H.input([D.bind(sig(name)), H.placeholder(holder)])
-		names = ["bench", "metric", "budget", "tokens", "gain", "lock", "goal"]
+		names = ["bench", "metric", "budget", "tokens", "gain", "lock", "goal", "provider", "modelid", "model"]
 		H.details([H.class("workorder chase-form"), D.preserve("open")].concat(names.map(|name| D.init_text(sig(name)))), [
 			H.summary([], [H.h2([], [H.text("Chase a benchmark")])]),
 			H.p([H.class("in")], [
@@ -212,7 +217,9 @@ Pages := [].{
 				field("token cap", input("tokens", "none"), "for providers that price runs at nothing"),
 				field("smallest gain", input("gain", "default: 2"), "percent; smaller changes are noise"),
 				field("locked files", H.input([H.class("mono"), D.bind(sig("lock")), H.placeholder("default: Go's *_test.go, cargo's benches/")]), "more git pathspecs the agent may not change, space-separated"),
+				field("model", model_picker(models, "", { provider: sig("provider"), id: sig("modelid"), model: sig("model") }, profile_model), model_hint(models)),
 			]),
+			model_lists(models),
 			H.textarea([D.bind(sig("goal")), H.placeholder("The goal, for the agent: what to make faster or smaller, and anything it must not do.")], []),
 			H.p([H.class("gate-now")], [H.text("Quality gate: "), gate_now(gate), H.span([H.class("hint")], [H.text(" Change it below.")])]),
 			H.div([H.class("actions")], [
@@ -221,6 +228,13 @@ Pages := [].{
 			]),
 		])
 	}
+
+	## The model picker's "none chosen", for a chase.
+	profile_model : Str
+	profile_model = "as the chaser's profile"
+
+	model_hint : Models -> Str
+	model_hint = |models| if models.is_empty() "provider/model as malachi names it, such as opencode-go/claude-haiku-5-5" else ""
 
 	## The project's quality gate, to change (`Site` saves it as `Gated`).
 	gate_form : Legion.Model, Project -> H.Html
@@ -351,8 +365,9 @@ Pages := [].{
 	# ---- an item -----------------------------------------------------------
 
 	## An item's page body.
-	item : Legion.Model, Pipeline.Item, Files, Doing -> Str
-	item = |model, it, files, doing| {
+	item : Legion.Model, Pipeline.Item, Files, Models, Doing -> Str
+	item = |model, it, files, models, doing| {
+		spending = with_run_so_far(it, doing)
 		at_spec = Pipeline.waiting(it) and Pipeline.reviewing(it) == OnSpec
 		at_result = Pipeline.waiting(it) and Pipeline.reviewing(it) == OnResult
 		checks =
@@ -376,11 +391,11 @@ Pages := [].{
 				Err(_) => None
 			}
 		frame(model, current, it.id, doing, H.div([H.id("detail")], [
-			head(model, it, files, doing),
+			head(model, spending, files, doing),
 			checkpoint(model, it, files),
 			verdict_box("Verifier", files.verdict),
 			verdict_box("Final review", files.review),
-			chase_box(it),
+			chase_box(spending, models),
 			checks,
 			gate,
 			baseline,
@@ -550,8 +565,8 @@ Pages := [].{
 
 	## A chase's progress: the number, a chart of every measurement, and
 	## the attempts, newest first.
-	chase_box : Pipeline.Item -> H.Html
-	chase_box = |it|
+	chase_box : Pipeline.Item, Models -> H.Html
+	chase_box = |it, models|
 		if !Pipeline.chasing(it) {
 			H.none
 		} else {
@@ -584,24 +599,65 @@ Pages := [].{
 				H.p([H.class("mono bench")], [H.text("$ ${c.bench}"), H.when(c.metric != "", H.span([H.class("hint")], [H.text("  following ${c.metric}")]))]),
 				standing,
 				H.raw(chart(it)),
+				steer_form(it),
 				H.when(!rows.is_empty(), H.ul([H.class("attempts")], rows.map(|line| {
 					kind = if line.contains(" kept ") "kept" else if line.contains(" no gain ") "no-gain" else "undone"
 					H.li([H.class(kind)], [H.text(line)])
 				}))),
 				H.when(!c.lock.is_empty(), H.p([H.class("hint")], [H.text("Locked: ${Str.join_with(c.lock, ", ")}")])),
-				H.when(!Pipeline.done(it), tune_form(it)),
+				H.when(!Pipeline.done(it), tune_form(it, models)),
 			])
 		}
 
+	## Notes to the chase's agents: the ones given, and a box for another,
+	## which can end the attempt under way so the next starts with it.
+	steer_form : Pipeline.Item -> H.Html
+	steer_form = |it| {
+		next = Pipeline.next_attempt(it).to_str()
+		# A new box after each note that was taken; one refused keeps its text.
+		n = it.steers.len().to_str()
+		note = D.signal("steernote${it.id}n${n}")
+		whom = D.signal("steerfor${it.id}")
+		which = D.signal("steerat${it.id}")
+		given = it.steers.map(|s| H.li([], [H.b([], [H.text(Chases.steer_for(s))]), H.text(" ${s.note} "), H.span([H.class("meta")], [H.text("given in round ${s.given.to_str()}")])]))
+		send = |when| D.post(["act", "steer", it.id, when, n])
+		if Pipeline.done(it) and given.is_empty() {
+			H.none
+		} else {
+			H.section([H.class("steer"), D.init_text(note), D.init(whom, "'every'"), D.init_text(which)], [
+				H.h3([], [H.text("Steering")]),
+				H.when(!given.is_empty(), H.ul([H.class("steers")], given)),
+				H.when(!Pipeline.done(it), H.many([
+					H.textarea([H.id("steer-${it.id}-${n}"), D.bind(note), H.placeholder("A note for the chaser: where to look, what to leave alone, what to try next.")], []),
+					H.div([H.class("actions")], [
+						H.label([H.class("hint")], [
+							H.text("For "),
+							H.select([D.bind(whom)], [
+								H.option([H.value("every")], [H.text("every attempt")]),
+								H.option([H.value("next")], [H.text("the next attempt (#${next})")]),
+								H.option([H.value("at")], [H.text("a later attempt")]),
+							]),
+							H.input([D.bind(which), H.attr("data-show", "${D.ref(whom)} == 'at'"), H.placeholder("number"), H.class("attempt")]),
+						]),
+						H.span([H.class("spacer")], []),
+						H.when(Pipeline.attempt_under_way(it) and !Pipeline.cut_asked(it), H.button([H.title("Drop attempt ${it.round.to_str()} now, unjudged; attempt ${next} starts with the note"), D.on_click(send("now")), D.disabled_when(D.blank(note))], [H.text("End attempt #${it.round.to_str()} now and use it")])),
+						H.button([H.class("primary"), D.on_click(send("later")), D.disabled_when(D.blank(note))], [H.text("Add note")]),
+					]),
+					H.p([H.class("hint")], [H.text(if Pipeline.cut_asked(it) "Ending attempt #${it.round.to_str()}…" else "Attempt #${next} is the first to read a new note; every attempt after it sees every note.")]),
+				])),
+			])
+		}
+	}
+
 	## The chase's settings, to change while it runs (`Site` journals the
 	## change; it applies from the next attempt).
-	tune_form : Pipeline.Item -> H.Html
-	tune_form = |it| {
+	tune_form : Pipeline.Item, Models -> H.Html
+	tune_form = |it, models| {
 		set = Chases.tunable(it.chase)
 		sig = |name| D.signal("tune${name}${it.id}")
 		field = |label, name, value, hint|
 			H.label([H.class("field")], [H.span([H.class("name")], [H.text(label)]), H.input([D.bind(sig(name)), H.value(value), H.placeholder(if value == "" "none" else value)]), H.span([H.class("hint")], [H.text(hint)])])
-		inits = [("budget", set.budget), ("tokens", set.tokens), ("runs", set.runs), ("gain", set.min_gain)].map(|(name, value)| D.init(sig(name), JsonValue.quote(value)))
+		inits = [("budget", set.budget), ("tokens", set.tokens), ("runs", set.runs), ("gain", set.min_gain), ("provider", model_choice(models, set.model).provider), ("modelid", model_id(model_choice(models, set.model))), ("model", model_choice(models, set.model).value)].map(|(name, value)| D.init(sig(name), JsonValue.quote(value)))
 		H.details([H.class("tune"), D.preserve("open")].concat(inits), [
 			H.summary([], [H.text("Change the settings")]),
 			H.div([H.class("fields")], [
@@ -609,9 +665,15 @@ Pages := [].{
 				field("token cap", "tokens", set.tokens, "empty for none"),
 				field("runs", "runs", set.runs, "the median of this many"),
 				field("smallest gain", "gain", set.min_gain, "percent"),
+				H.label([H.class("field")], [
+					H.span([H.class("name")], [H.text("model")]),
+					model_picker(models, set.model, { provider: sig("provider"), id: sig("modelid"), model: sig("model") }, profile_model),
+					H.span([H.class("hint")], [H.text(model_hint(models))]),
+				]),
 			]),
+			model_lists(models),
 			H.div([H.class("actions")], [
-				H.span([H.class("hint")], [H.text("They apply from the next attempt; attempts already measured keep their outcome.")]),
+				H.span([H.class("hint")], [H.text("They apply from the next attempt; what is spent so far still counts, whichever model spent it.")]),
 				H.button([H.class("primary"), D.on_click(D.post(["act", "tune", it.id]))], [H.text("Save")]),
 			]),
 		])
@@ -731,7 +793,9 @@ Pages := [].{
 		# Runs journaled before usage was kept have none to show.
 		unknown = H.span([H.class("meta")], [H.text("?")])
 		rows = it.runs.map(|r| {
-			outcome = if r.ok "ok" else "error"
+			# A chaser someone stopped did not fail.
+			ended = !r.ok and it.measures.any(|m| m.round == r.round and (m.status == "ended early" or m.status == "stopped"))
+			outcome = if r.ok "ok" else if ended "ended" else "error"
 			sp = r.spent
 			cells =
 				if sp.turns > 0 {
@@ -747,7 +811,18 @@ Pages := [].{
 				}
 			H.tr([], [cell(r.role), cell(r.round.to_str())].concat(cells).append(H.td([H.class("o-${outcome}")], [H.text(outcome)])))
 		})
-		current = H.when(doing.id == it.id, H.tr([H.class("current")], [H.td([], [running_now(doing)]), cell(it.round.to_str())].concat(List.repeat(cell(""), 5)).append(H.td([H.class("o-running")], [H.text("running")]))))
+		so_far = doing.spent
+		used = |text| cell(if so_far.turns > 0 text else "")
+		current = H.when(doing.id == it.id, H.tr([H.class("current")], [
+			H.td([], [running_now(doing)]),
+			cell(it.round.to_str()),
+			H.td([H.class("mono")], [H.text(so_far.model)]),
+			used(so_far.turns.to_str()),
+			used(tokens(so_far.tokens)),
+			used(if so_far.cost_micros > 0 dollars(so_far.cost_micros) else "?"),
+			ticking(doing.since_ms),
+			H.td([H.class("o-running")], [H.text("running")]),
+		]))
 		if rows.is_empty() and doing.id != it.id {
 			H.none
 		} else {
@@ -755,6 +830,31 @@ Pages := [].{
 			H.section([H.class("runs")], [H.h2([], [H.text("Runs")]), H.table([], [H.tr([], heads)].concat(rows).append(current))])
 		}
 	}
+
+	## A cell with the time since `since_ms`, kept current by the page
+	## itself. The server never changes it, so patches leave it alone.
+	ticking : U64 -> H.Html
+	ticking = |since_ms|
+		if since_ms == 0 {
+			H.td([], [])
+		} else {
+			since = since_ms.to_str()
+			H.td([
+				H.id("since-${since}"),
+				H.flag("data-ignore-morph"),
+				H.attr("data-on-interval__duration.1s.leading", "el.textContent = (s => s < 60 ? s + 's' : s < 3600 ? Math.floor(s / 60) + 'm' + String(s % 60).padStart(2, '0') + 's' : Math.floor(s / 3600) + 'h' + String(Math.floor(s % 3600 / 60)).padStart(2, '0') + 'm')(Math.max(0, Math.floor((Date.now() - ${since}) / 1000)))"),
+			], [])
+		}
+
+	## The item with what its agent has used so far counted as a run, for
+	## totals that keep up with it.
+	with_run_so_far : Pipeline.Item, Doing -> Pipeline.Item
+	with_run_so_far = |it, doing|
+		if doing.id == it.id and doing.spent.turns > 0 {
+			{ ..it, runs: it.runs.append({ role: doing.agent, round: it.round, ok: True, spent: doing.spent }) }
+		} else {
+			it
+		}
 
 	## The item's runs in all: tokens and cost, for its header.
 	totals : Pipeline.Item -> H.Html
@@ -1373,7 +1473,7 @@ Pages := [].{
 
 expect Pages.diff_html("+a\n-<b>\n c").render() == "<pre><span class=\"add\">+a</span>\n<span class=\"del\">-&lt;b&gt;</span>\n c</pre>"
 expect Pages.title_of("  Add a flag\n\nmore words ") == "Add a flag"
-expect Pages.overview(Legion.empty, { id: "", what: "", agent: "" }).contains("No items yet")
+expect Pages.overview(Legion.empty, { ..Pages.idle, id: "", what: "", agent: "" }).contains("No items yet")
 expect {
 	model = Legion.replay("created\t1\t/r/one\tx\ncreated\t2\t/r/two\ty\ncreated\t3\t/r/one\tz\n").model
 	ps = Pages.projects(model)
@@ -1381,14 +1481,14 @@ expect {
 }
 expect {
 	model = Legion.replay("created\t1\t/r\tx\nfired\t1\tspec_ready\t\nfired\t1\tchecks_ready\t\n").model
-	page = Pages.overview(model, { id: "", what: "", agent: "" })
+	page = Pages.overview(model, { ..Pages.idle, id: "", what: "", agent: "" })
 	page.contains("<span class=\"state s-spec_review\">spec</span> x") and page.contains("<b>1</b> waiting on you") and Pages.title(model) == "(1) legion"
 }
 expect {
 	model = Legion.replay("created\t1\t/r\tx\nfired\t1\tspec_ready\t\nfired\t1\tchecks_ready\t\n").model
 	match model.items.first() {
 		Ok(it) => {
-			page = Pages.item(model, it, Pages.no_files, { id: "", what: "", agent: "" })
+			page = Pages.item(model, it, Pages.no_files, [], { ..Pages.idle, id: "", what: "", agent: "" })
 			page.contains("Approve the spec?") and page.contains("@post('/act/decide/1/approve/2/reason1at0specreview')")
 		}
 		Err(_) => False
@@ -1398,7 +1498,7 @@ expect {
 	model = Legion.replay("created\t1\t/r\tAdd <b>x</b>\n").model
 	match Pages.projects(model).first() {
 		Ok(p) => {
-			page = Pages.project(model, p, [], { id: "", what: "", agent: "" })
+			page = Pages.project(model, p, [], [], { ..Pages.idle, id: "", what: "", agent: "" })
 			page.contains("Add &lt;b&gt;x&lt;/b&gt;") and page.contains("data-signals:newrequest2__ifmissing") and page.contains("@post('/act/newin/1/newrequest2')")
 		}
 		Err(_) => False
@@ -1421,8 +1521,8 @@ expect {
 	model = Legion.replay("created\t1\t/r\tx\n").model
 	match Legion.find(model, "1") {
 		Ok(it) => {
-			working = Pages.item(model, it, Pages.no_files, { id: "1", what: "spec: the scout is working", agent: "scout" })
-			between = Pages.item(model, it, Pages.no_files, { id: "1", what: "spec", agent: "" })
+			working = Pages.item(model, it, Pages.no_files, [], { ..Pages.idle, id: "1", what: "spec: the scout is working", agent: "scout" })
+			between = Pages.item(model, it, Pages.no_files, [], { ..Pages.idle, id: "1", what: "spec", agent: "" })
 			working.contains("href=\"/agents?back=/items/1\"")
 			and working.contains("@post('/act/stop/1')")
 			and !between.contains("/act/stop/")

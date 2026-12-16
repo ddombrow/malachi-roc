@@ -552,3 +552,77 @@ fn a_chase_stops_for_review() {
     w.run();
     assert!(w.show().contains("rejected"), "{}", w.show());
 }
+
+/// A chase steered while it runs: a general note waits for the next
+/// attempt, `--now` ends the one under way (its chaser, or its benchmark)
+/// and the next starts with the note; the chase's model changes between
+/// attempts and the total spent carries on.
+#[test]
+fn a_chase_is_steered_while_it_runs() {
+    let cost = |c: &str| json!({ "write": { "cost.txt": format!("{c}\n") }, "reply": format!("Idea: cost {c}\nCommit: cost {c}") });
+    let w = World::new("steer", json!({ "chaser": [
+        { "run": "echo 1 > cost.txt; sleep 60", "reply": "Idea: never finished" },
+        cost("SLOW"),
+        cost("800"),
+        { "reply": "Idea: none" },
+    ] }));
+    std::fs::write(w.repo.join("cost.txt"), "1000\n").unwrap();
+    std::fs::write(w.repo.join("bench.sh"), "c=$(cat cost.txt)\n[ \"$c\" = SLOW ] && { touch slow; sleep 8; }\necho \"BenchmarkWork-8   100   $c ns/op\"\n").unwrap();
+    w.git(&["add", "."]);
+    w.git(&["commit", "-q", "-m", "Bench"]);
+    let repo = w.repo.to_str().unwrap();
+    w.legion(&["gate", repo, "none"]);
+    // Each chaser run costs $0.001: four of them, the one cut short too.
+    w.legion(&["chase", "--budget=0.004", "--runs=1", "--model=fake/model", repo, "bash bench.sh", "Cheaper"]);
+    assert!(w.legion_ok(&["steer", "1", "--attempt=0", "x"], false).contains("the next is 1"));
+
+    let until = |what: &str, ready: &dyn Fn() -> bool| {
+        let started = std::time::Instant::now();
+        while !ready() {
+            assert!(started.elapsed().as_secs() < 30, "waited too long for {what}:\n{}", w.show());
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    };
+    let called = |n: usize| w.calls().len() >= n;
+    let started = std::time::Instant::now();
+    std::thread::scope(|s| {
+        let run = s.spawn(|| w.run());
+        until("the first chaser", &|| called(1));
+        w.legion(&["steer", "1", "keep", "the", "code", "safe"]);
+        w.legion(&["tune", "1", "--model=fake/other-model"]);
+        w.legion(&["steer", "1", "--attempt=3", "aim for 800"]);
+        w.legion(&["steer", "1", "--now", "--attempt=next", "look at the parser"]);
+        // The second attempt's benchmark is slow; end that one too.
+        until("the slow benchmark", &|| find(&w.dir.join("trees"), "slow"));
+        w.legion(&["steer", "1", "--now", "stop slowing it down"]);
+        run.join().unwrap();
+    });
+    assert!(started.elapsed().as_secs() < 45);
+
+    let shown = w.show();
+    assert!(shown.contains("result_review (chase), round 5: waiting for a human"), "{shown}");
+    assert!(shown.contains("#1 ended early\n") && shown.contains("#2 ended early: cost SLOW"), "{shown}");
+    assert!(shown.contains("#3 kept 800 (+20%): cost 800"), "{shown}");
+    assert!(shown.contains("budget spent: $0.004 of $0.004"), "{shown}");
+    assert_eq!(w.git(&["log", "--format=%s", "main..legion/1"]).trim(), "cost 800");
+
+    let first = w.task("chaser", 1);
+    assert!(!first.contains("Steering"), "{first}");
+    let second = w.task("chaser", 2);
+    assert!(second.contains("- for every attempt: keep the code safe"), "{second}");
+    assert!(second.contains("- for attempt 3, still to come: aim for 800"), "{second}");
+    assert!(second.contains("- for THIS attempt: look at the parser"), "{second}");
+    assert!(second.contains("attempt 1: ended early: (cut short by the person steering; not judged)"), "{second}");
+    let third = w.task("chaser", 3);
+    assert!(third.contains("- for THIS attempt: aim for 800"), "{third}");
+    assert!(third.contains("- for attempt 2, already made: look at the parser"), "{third}");
+    assert!(third.contains("- for every attempt: stop slowing it down"), "{third}");
+    let models: Vec<String> = w.calls().iter().map(|c| c["args"].to_string()).collect();
+    assert!(models[0].contains("fake/model") && models[1].contains("fake/other-model"), "{models:?}");
+}
+
+/// Whether a file of this name is anywhere under `dir`.
+fn find(dir: &Path, name: &str) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else { return false };
+    entries.flatten().any(|e| e.file_name() == name || (e.file_type().is_ok_and(|t| t.is_dir()) && find(&e.path(), name)))
+}

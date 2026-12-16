@@ -1,8 +1,10 @@
+import pf.Clock
 import pf.JsonValue
 import Answers
 import Bench
 import Chases
 import Journal
+import Legion
 import Pipeline
 import Site
 import Work
@@ -369,30 +371,43 @@ Steps := [].{
 		} else if Pipeline.budget_spent(it) {
 			attempts = Pipeline.spent_since_decision(it).attempts
 			Ok([Fired({ id: it.id, trigger: "done", note: "budget spent: ${Chases.spent(it)}, ${attempts.to_str()} attempts" })])
+		} else if Pipeline.cut_asked(it) {
+			# Asked to end just as legion itself stopped.
+			Ok([measured("", "ended early", ""), go_on])
 		} else {
 			(best, unit) =
 				match (Pipeline.best(it), it.measures.find_first(|m| m.status == "baseline")) {
 					(Ok(b), Ok(base)) => (F64.from_str(b.value) ?? 0.0, base.note)
 					_ => return Err(WorkFailed("item ${it.id} has no baseline to beat"))
 				}
-			got =
-				match Work.ask!(ctx, "chaser", tree, chase_task(it, best, unit)) {
-					Ok(g) => g
+			# From here a note for "the next attempt" is for the one after
+			# this; read what came before, and the settings as they are now.
+			told = begin!(ctx, it)?
+			mine = { ..ctx, chosen_model: told.chase.model, doing: { ..ctx.doing, since_ms: Clock.now_ms!({}) } }
+			got = Work.try_ask!(mine, "chaser", tree, chase_task(told, best, unit))?
+			ran = Ran({ id: it.id, role: "chaser", round: it.round, ok: got.reply.is_ok(), spent: got.spent })
+			reply =
+				match got.reply {
+					Ok(text) => text
 					# Stopping the chaser stops the chase: its half-made change
 					# goes, and what was kept waits for the result review.
-					Err(WorkFailed(msg)) if msg.ends_with(Work.stopped_note) => {
+					Err(why) if why == Work.stopped_note => {
 						Work.undo!(ctx, it)?
 						attempts = Pipeline.spent_since_decision(it).attempts
-						return Ok([measured("", "stopped", ""), Fired({ id: it.id, trigger: "done", note: "stopped by you after ${attempts.to_str()} attempts, spent ${Chases.spent(it)}" })])
+						return Ok([ran, measured("", "stopped", ""), Fired({ id: it.id, trigger: "done", note: "stopped by you after ${attempts.to_str()} attempts, spent ${Chases.spent(it)}" })])
 					}
-					Err(e) => return Err(e)
+					Err(why) if why == Work.cut_note => {
+						Work.undo!(ctx, it)?
+						return Ok([ran, measured("", "ended early", ""), go_on])
+					}
+					Err(why) => return Err(WorkFailed("the chaser: ${why}"))
 				}
-			Work.write!("${Work.logs_dir(ctx, it)}/chaser-${round}.md", got.reply)?
-			ran = Ran({ id: it.id, role: "chaser", round: it.round, ok: True, spent: got.spent })
-			idea = said_line(got.reply, "Idea:")
+			judging = { ..mine, doing: { ..mine.doing, spent: got.spent } }
+			Work.write!("${Work.logs_dir(ctx, it)}/chaser-${round}.md", reply)?
+			idea = said_line(reply, "Idea:")
 			# A subject in brackets or angles is the chaser saying it has none.
 			subject =
-				match said_line(got.reply, "Commit:") {
+				match said_line(reply, "Commit:") {
 					s if s.starts_with("(") or s.starts_with("<") or s.starts_with("[") => ""
 					s => s
 				}
@@ -412,7 +427,14 @@ Steps := [].{
 				if ctx.gate == "" {
 					{ passed: True, entries: [] }
 				} else {
-					g = Work.run_gate!(ctx, tree)?
+					g =
+						match Work.run_gate!(judging, tree) {
+							Err(WorkFailed(why)) if why == Work.cut_note => {
+								Work.drop_commit!(ctx, it)?
+								return Ok([ran, measured("", "ended early", note), go_on])
+							}
+							other => other?
+						}
 					Work.write!("${Work.logs_dir(ctx, it)}/gate-${round}.txt", g.output)?
 					{ passed: g.passed, entries: [Checked({ id: it.id, gate: True, round: it.round, passed: g.passed, tampered: False })] }
 				}
@@ -420,7 +442,14 @@ Steps := [].{
 				Work.drop_commit!(ctx, it)?
 				return Ok([ran].concat(gate.entries).concat([measured("", "gate failed", note), go_on]))
 			}
-			b = Work.run_bench!(ctx, tree, c)?
+			b =
+				match Work.run_bench!(judging, tree, c) {
+					Err(WorkFailed(why)) if why == Work.cut_note => {
+						Work.drop_commit!(ctx, it)?
+						return Ok([ran].concat(gate.entries).concat([measured("", "ended early", note), go_on]))
+					}
+					other => other?
+				}
 			Work.write!(log, b.output)?
 			result =
 				match b.value {
@@ -443,6 +472,21 @@ Steps := [].{
 		}
 	}
 
+	## Journal that the attempt's chaser is about to get its task, and give
+	## the item as it is then, with every note before that.
+	begin! : Work.Ctx, Pipeline.Item => Try(Pipeline.Item, [WorkFailed(Str)])
+	begin! = |ctx, it| {
+		match Site.record!(ctx.home, [At({ id: it.id, version: Pipeline.version(it) }), Began({ id: it.id, round: it.round })]) {
+			Ok({}) => {}
+			Err(Refused(why)) => return Err(WorkFailed(why))
+			Err(SiteFailed(why)) => return Err(WorkFailed(why))
+		}
+		match Site.load!(ctx.home) {
+			Ok(model) => Legion.find(model, it.id).map_err(|Refused(why)| WorkFailed(why))
+			Err(SiteFailed(why)) => Err(WorkFailed(why))
+		}
+	}
+
 	## What the chaser is told: the goal, the benchmark, the number to beat
 	## and every earlier attempt.
 	chase_task : Pipeline.Item, F64, Str -> Str
@@ -456,7 +500,9 @@ Steps := [].{
 		history = if attempts.is_empty() "None yet: this is the first." else Str.join_with(attempts.take_last(40), "\n")
 		locked = if c.lock.is_empty() "" else "\nLocked (never change these; git pathspecs): ${Str.join_with(c.lock, ", ")}"
 		feedback = if it.feedback == "" "" else "\n\n${it.feedback}"
-		"Goal: ${it.request}\n\nBenchmark: `${c.bench}`, run from the repository root. legion follows ${follows} (${unit}, ${direction} is better), the median of ${c.runs.to_str()} runs.\nBaseline: ${baseline}. Best so far, to beat: ${Bench.show(best)}. legion keeps a change only if it improves on that by at least ${gain}%.${locked}\n\nEarlier attempts (each one's gain is on the best at the time):\n${history}\n\nDo not repeat an earlier idea, under the same or another name, unless you say what is different this time and why it should do better; an attempt marked worth trying again is the exception.\n\nThis is attempt ${it.round.to_str()}.${feedback}"
+		notes = Chases.steering(it)
+		steering = if notes.is_empty() "" else "\n\nSteering from the person you work for. Follow it: it comes before your own ideas and before the rule above, and where two notes disagree the later one wins. A note for another attempt is there so you know the plan.\n${Str.join_with(notes, "\n")}"
+		"Goal: ${it.request}\n\nBenchmark: `${c.bench}`, run from the repository root. legion follows ${follows} (${unit}, ${direction} is better), the median of ${c.runs.to_str()} runs.\nBaseline: ${baseline}. Best so far, to beat: ${Bench.show(best)}. legion keeps a change only if it improves on that by at least ${gain}%.${locked}\n\nEarlier attempts (each one's gain is on the best at the time):\n${history}\n\nDo not repeat an earlier idea, under the same or another name, unless you say what is different this time and why it should do better; an attempt marked worth trying again is the exception.\n\nThis is attempt ${it.round.to_str()}.${steering}${feedback}"
 	}
 
 	## The text after `label` on the reply's last line starting with it.

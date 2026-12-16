@@ -126,6 +126,8 @@ Legion := [].{
 			Judged(e) => change(model, e.id, |it| Ok({ ..it, verdicts: it.verdicts.append({ node: e.node, round: e.round, pass: e.pass }) }))
 			Paused(e) => change(model, e.id, |it| Pipeline.pause(it, e.until_ms))
 			Chasing(e) => change(model, e.id, |it| Ok({ ..it, chase: e.chase }))
+			Steered(e) => change(model, e.id, |it| Pipeline.steer(it, e.target, e.now, e.note))
+			Began(e) => change(model, e.id, |it| Ok({ ..it, began: e.round }))
 			Measured(e) => change(model, e.id, |it| Ok({ ..it, measures: it.measures.append(e.measure) }))
 		}
 

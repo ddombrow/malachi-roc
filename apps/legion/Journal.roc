@@ -34,6 +34,11 @@ Journal := [].{
 		Chasing({ id : Str, chase : Pipeline.Chase }),
 		## A chase's baseline or attempt, measured.
 		Measured({ id : Str, measure : Pipeline.Measure }),
+		## A person's note to a chase, for every attempt or one; `now` ends
+		## the attempt under way.
+		Steered({ id : Str, target : Pipeline.Target, now : Bool, note : Str }),
+		## An attempt's chaser is about to get its task, with the notes so far.
+		Began({ id : Str, round : U64 }),
 		## The step failed on a usage or rate limit: retry it on its own once
 		## the clock passes `until_ms` (`Limits`).
 		Paused({ id : Str, until_ms : U64 }),
@@ -65,9 +70,11 @@ Journal := [].{
 				Paused(e) => ["paused", e.id, e.until_ms.to_str()]
 				Chasing(e) => {
 					c = e.chase
-					["chase", e.id, c.bench, c.metric, c.budget_micros.to_str(), c.tokens.to_str(), c.runs.to_str(), c.min_gain_bp.to_str(), Str.join_with(c.lock, "\n")]
+					["chase", e.id, c.bench, c.metric, c.budget_micros.to_str(), c.tokens.to_str(), c.runs.to_str(), c.min_gain_bp.to_str(), Str.join_with(c.lock, "\n"), c.model]
 				}
 				Measured(e) => ["measured", e.id, e.measure.round.to_str(), e.measure.value, e.measure.status, e.measure.note]
+				Steered(e) => ["steer", e.id, target_name(e.target), bool(e.now), e.note]
+				Began(e) => ["began", e.id, e.round.to_str()]
 				At(e) => ["at", e.id, e.version.to_str()]
 			}
 		Str.join_with(fields.map(escape), "\t")
@@ -82,6 +89,8 @@ Journal := [].{
 			Added(_) => ""
 			Chasing(e) => e.id
 			Measured(e) => e.id
+			Steered(e) => e.id
+			Began(e) => e.id
 			Created(e) => e.id
 			Based(e) => e.id
 			Noted(e) => e.id
@@ -126,13 +135,33 @@ Journal := [].{
 				Ok(Judged({ id, node: if flag(final)? "review" else "verify", round: num(round)?, pass: flag(pass)? }))
 			["judged", id, _, round, pass, node] => Ok(Judged({ id, node, round: num(round)?, pass: flag(pass)? }))
 			["paused", id, until] => Ok(Paused({ id, until_ms: num(until)? }))
-			["chase", id, bench, metric, budget, tokens, runs, gain, lock] =>
-				Ok(Chasing({ id, chase: { bench, metric, budget_micros: num(budget)?, tokens: num(tokens)?, runs: num(runs)?, min_gain_bp: num(gain)?, lock: Str.split_on(lock, "\n").keep_if(|l| l != "") } }))
+			# Chases journaled before they had their own model.
+			["chase", _, _, _, _, _, _, _, _] => decode("${line}\t")
+			["chase", id, bench, metric, budget, tokens, runs, gain, lock, model] =>
+				Ok(Chasing({ id, chase: { bench, metric, budget_micros: num(budget)?, tokens: num(tokens)?, runs: num(runs)?, min_gain_bp: num(gain)?, lock: Str.split_on(lock, "\n").keep_if(|l| l != ""), model } }))
 			["measured", id, round, value, status, note] => Ok(Measured({ id, measure: { round: num(round)?, value, status, note } }))
+			["steer", id, target, now, note] => Ok(Steered({ id, target: target_of(target)?, now: flag(now)?, note }))
+			["began", id, round] => Ok(Began({ id, round: num(round)? }))
 			["at", id, version] => Ok(At({ id, version: num(version)? }))
 			_ => bad
 		}
 	}
+
+	target_name : Pipeline.Target -> Str
+	target_name = |t|
+		match t {
+			Every => "every"
+			Next => "next"
+			Attempt(n) => n.to_str()
+		}
+
+	target_of : Str -> Try(Pipeline.Target, [BadEntry(Str)])
+	target_of = |s|
+		match s {
+			"every" => Ok(Every)
+			"next" => Ok(Next)
+			_ => num(s).map_ok(|n| Attempt(n))
+		}
 
 	num : Str -> Try(U64, [BadEntry(Str)])
 	num = |s|
@@ -199,7 +228,11 @@ expect {
 	entries = [
 		At({ id: "1", version: 7 }),
 		Paused({ id: "1", until_ms: 1797200000000 }),
-		Chasing({ id: "1", chase: { bench: "go test -bench=. -run=^$ ./...", metric: "BenchmarkParse ns/op", budget_micros: 5_000_000, tokens: 0, runs: 3, min_gain_bp: 200, lock: [":(glob)**/*_test.go", "bench"] } }),
+		Chasing({ id: "1", chase: { bench: "go test -bench=. -run=^$ ./...", metric: "BenchmarkParse ns/op", budget_micros: 5_000_000, tokens: 0, runs: 3, min_gain_bp: 200, lock: [":(glob)**/*_test.go", "bench"], model: "opencode-go/claude-haiku-5-5" } }),
+		Steered({ id: "1", target: Every, now: False, note: "prefer\nsafe code" }),
+		Steered({ id: "1", target: Next, now: True, note: "try SIMD" }),
+		Steered({ id: "1", target: Attempt(9), now: False, note: "x" }),
+		Began({ id: "1", round: 3 }),
 		Measured({ id: "1", measure: { round: 2, value: "2400.5", status: "kept", note: "Reuse the\tbuffer" } }),
 		Defined({ name: "quick", dot: "digraph quick {\n  a [kind=build];\n}" }),
 		Created({ id: "1", repo: "/src/x", request: "Fix\tthe \\t bug\nin two lines\\", workflow: "build" }),
@@ -228,3 +261,6 @@ expect Journal.decode("judged\t1\t1\t2\t0") == Ok(Judged({ id: "1", node: "revie
 expect Journal.decode("").is_err()
 # A run journaled before usage was kept reads as having spent nothing.
 expect Journal.decode("ran\t1\tbuilder\t1\t1") == Ok(Ran({ id: "1", role: "builder", round: 1, ok: True, spent: Pipeline.nothing_spent }))
+
+# A chase journaled before chases had their own model still reads.
+expect Journal.decode("chase\t8\tjust bench\t\t5000000\t0\t3\t500\t") == Ok(Chasing({ id: "8", chase: { ..Pipeline.no_chase, bench: "just bench", budget_micros: 5_000_000, min_gain_bp: 500 } }))

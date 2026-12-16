@@ -1821,6 +1821,137 @@ const _: () = assert!(core::mem::align_of::<ExitedOrFailedOrTimedOut>() == 4, "E
 #[cfg(target_pointer_width = "32")]
 const _: () = assert!(core::mem::offset_of!(ExitedOrFailedOrTimedOut, tag) == 28, "ExitedOrFailedOrTimedOut tag offset mismatch");
 
+/// Tag discriminant for ExitedOrFailedOrRunningOrTimedOut.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExitedOrFailedOrRunningOrTimedOutTag {
+    Exited = 0,
+    Failed = 1,
+    Running = 2,
+    TimedOut = 3,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub union ExitedOrFailedOrRunningOrTimedOutPayload {
+    pub exited: core::mem::ManuallyDrop<AnonStructEd630ae9e00a1683>,
+    pub failed: core::mem::ManuallyDrop<RocStr>,
+    pub running: [u8; 0],
+    pub timed_out: [u8; 0],
+}
+
+#[cfg(target_pointer_width = "32")]
+#[repr(align(4))]
+#[derive(Clone, Copy)]
+pub struct ExitedOrFailedOrRunningOrTimedOutPayloadAlignment;
+
+/// Tag union: ExitedOrFailedOrRunningOrTimedOut
+#[cfg(target_pointer_width = "32")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ExitedOrFailedOrRunningOrTimedOut {
+    pub _payload_alignment: [ExitedOrFailedOrRunningOrTimedOutPayloadAlignment; 0],
+    pub payload: [u8; 28],
+    pub tag: ExitedOrFailedOrRunningOrTimedOutTag,
+}
+
+/// Tag union: ExitedOrFailedOrRunningOrTimedOut
+#[cfg(not(target_pointer_width = "32"))]
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ExitedOrFailedOrRunningOrTimedOut {
+    pub payload: ExitedOrFailedOrRunningOrTimedOutPayload,
+    pub tag: ExitedOrFailedOrRunningOrTimedOutTag,
+}
+
+impl ExitedOrFailedOrRunningOrTimedOut {
+    /// Borrow the `Exited` payload without creating another owner.
+    ///
+    /// # Safety
+    /// `self.tag` must be `ExitedOrFailedOrRunningOrTimedOutTag::Exited` and the payload must still be initialized.
+    #[cfg(target_pointer_width = "32")]
+    pub unsafe fn borrow_payload_exited_unchecked(&self) -> &AnonStructEd630ae9e00a1683 {
+        unsafe { &*(self.payload.as_ptr() as *const AnonStructEd630ae9e00a1683) }
+    }
+
+    /// Borrow the `Exited` payload without creating another owner.
+    ///
+    /// # Safety
+    /// `self.tag` must be `ExitedOrFailedOrRunningOrTimedOutTag::Exited` and the payload must still be initialized.
+    #[cfg(not(target_pointer_width = "32"))]
+    pub unsafe fn borrow_payload_exited_unchecked(&self) -> &AnonStructEd630ae9e00a1683 {
+        unsafe { &*(&self.payload.exited as *const core::mem::ManuallyDrop<AnonStructEd630ae9e00a1683> as *const AnonStructEd630ae9e00a1683) }
+    }
+
+    /// Move the `Exited` payload out of one owned tag-union shell.
+    ///
+    /// # Safety
+    /// `self.tag` must be `ExitedOrFailedOrRunningOrTimedOutTag::Exited`. After this call, `self` is logically uninitialized and must not be read or destroyed.
+    #[cfg(target_pointer_width = "32")]
+    pub unsafe fn take_payload_exited_unchecked(&mut self) -> AnonStructEd630ae9e00a1683 {
+        unsafe { core::ptr::read(self.payload.as_ptr() as *const AnonStructEd630ae9e00a1683) }
+    }
+
+    /// Move the `Exited` payload out of one owned tag-union shell.
+    ///
+    /// # Safety
+    /// `self.tag` must be `ExitedOrFailedOrRunningOrTimedOutTag::Exited`. After this call, `self` is logically uninitialized and must not be read or destroyed.
+    #[cfg(not(target_pointer_width = "32"))]
+    pub unsafe fn take_payload_exited_unchecked(&mut self) -> AnonStructEd630ae9e00a1683 {
+        unsafe { core::mem::ManuallyDrop::take(&mut self.payload.exited) }
+    }
+
+    /// Borrow the `Failed` payload without creating another owner.
+    ///
+    /// # Safety
+    /// `self.tag` must be `ExitedOrFailedOrRunningOrTimedOutTag::Failed` and the payload must still be initialized.
+    #[cfg(target_pointer_width = "32")]
+    pub unsafe fn borrow_payload_failed_unchecked(&self) -> &RocStr {
+        unsafe { &*(self.payload.as_ptr() as *const RocStr) }
+    }
+
+    /// Borrow the `Failed` payload without creating another owner.
+    ///
+    /// # Safety
+    /// `self.tag` must be `ExitedOrFailedOrRunningOrTimedOutTag::Failed` and the payload must still be initialized.
+    #[cfg(not(target_pointer_width = "32"))]
+    pub unsafe fn borrow_payload_failed_unchecked(&self) -> &RocStr {
+        unsafe { &*(&self.payload.failed as *const core::mem::ManuallyDrop<RocStr> as *const RocStr) }
+    }
+
+    /// Move the `Failed` payload out of one owned tag-union shell.
+    ///
+    /// # Safety
+    /// `self.tag` must be `ExitedOrFailedOrRunningOrTimedOutTag::Failed`. After this call, `self` is logically uninitialized and must not be read or destroyed.
+    #[cfg(target_pointer_width = "32")]
+    pub unsafe fn take_payload_failed_unchecked(&mut self) -> RocStr {
+        unsafe { core::ptr::read(self.payload.as_ptr() as *const RocStr) }
+    }
+
+    /// Move the `Failed` payload out of one owned tag-union shell.
+    ///
+    /// # Safety
+    /// `self.tag` must be `ExitedOrFailedOrRunningOrTimedOutTag::Failed`. After this call, `self` is logically uninitialized and must not be read or destroyed.
+    #[cfg(not(target_pointer_width = "32"))]
+    pub unsafe fn take_payload_failed_unchecked(&mut self) -> RocStr {
+        unsafe { core::mem::ManuallyDrop::take(&mut self.payload.failed) }
+    }
+
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::size_of::<ExitedOrFailedOrRunningOrTimedOut>() == 64, "ExitedOrFailedOrRunningOrTimedOut size mismatch");
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::align_of::<ExitedOrFailedOrRunningOrTimedOut>() == 8, "ExitedOrFailedOrRunningOrTimedOut alignment mismatch");
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::offset_of!(ExitedOrFailedOrRunningOrTimedOut, tag) == 56, "ExitedOrFailedOrRunningOrTimedOut tag offset mismatch");
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(core::mem::size_of::<ExitedOrFailedOrRunningOrTimedOut>() == 32, "ExitedOrFailedOrRunningOrTimedOut size mismatch");
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(core::mem::align_of::<ExitedOrFailedOrRunningOrTimedOut>() == 4, "ExitedOrFailedOrRunningOrTimedOut alignment mismatch");
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(core::mem::offset_of!(ExitedOrFailedOrRunningOrTimedOut, tag) == 28, "ExitedOrFailedOrRunningOrTimedOut tag offset mismatch");
+
 /// Tag discriminant for FailedOrMissingOrRead.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3587,6 +3718,101 @@ unsafe impl RocRelease<HostCmdRunArgs> for HostCmdRunArgsRelease {
     }
 }
 
+/// Arguments for Host.cmd_start!
+/// Roc signature: { args : List(Str), cwd : Str, network : Bool, program : Str, readable : List(Str), sandbox : Bool, timeout_s : U64 } => U64
+/// Refcounted fields are owned by the hosted function.
+#[cfg(target_pointer_width = "32")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct HostCmdStartArgs {
+    pub timeout_s: u64,
+    pub args: RocList<RocStr>,
+    pub cwd: RocStr,
+    pub program: RocStr,
+    pub readable: RocList<RocStr>,
+    pub network: bool,
+    pub sandbox: bool,
+}
+
+/// Arguments for Host.cmd_start!
+/// Roc signature: { args : List(Str), cwd : Str, network : Bool, program : Str, readable : List(Str), sandbox : Bool, timeout_s : U64 } => U64
+/// Refcounted fields are owned by the hosted function.
+#[cfg(not(target_pointer_width = "32"))]
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct HostCmdStartArgs {
+    pub timeout_s: u64,
+    pub args: RocList<RocStr>,
+    pub cwd: RocStr,
+    pub program: RocStr,
+    pub readable: RocList<RocStr>,
+    pub network: bool,
+    pub sandbox: bool,
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::size_of::<HostCmdStartArgs>() == 112, "HostCmdStartArgs size mismatch");
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::align_of::<HostCmdStartArgs>() == 8, "HostCmdStartArgs alignment mismatch");
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(core::mem::size_of::<HostCmdStartArgs>() == 64, "HostCmdStartArgs size mismatch");
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(core::mem::align_of::<HostCmdStartArgs>() == 8, "HostCmdStartArgs alignment mismatch");
+
+impl HostCmdStartArgs {
+    /// Recursively decrement Roc-owned fields.
+    ///
+    /// # Safety
+    /// `self` must own one live Roc reference for each refcounted field.
+    pub unsafe fn decref(self, roc_host: &RocHost) {
+        let value = self;
+        unsafe { decref_list_of_str(value.args, roc_host); }
+        unsafe { value.cwd.decref(roc_host); }
+        unsafe { value.program.decref(roc_host); }
+        unsafe { decref_list_of_str(value.readable, roc_host); }
+    }
+
+    /// Increment Roc-owned fields.
+    ///
+    /// # Safety
+    /// `self` must point at live Roc allocations. The retained references must
+    /// be balanced by later decrefs.
+    pub unsafe fn incref(self, amount: isize) {
+        let value = self;
+        unsafe { value.args.incref(amount); }
+        unsafe { value.cwd.incref(amount); }
+        unsafe { value.program.incref(amount); }
+        unsafe { value.readable.incref(amount); }
+    }
+}
+
+pub struct HostCmdStartArgsRelease;
+
+unsafe impl RocRelease<HostCmdStartArgs> for HostCmdStartArgsRelease {
+    unsafe fn release(value: HostCmdStartArgs, roc_host: &RocHost) {
+        unsafe { value.decref(roc_host); }
+    }
+}
+
+/// Arguments for Host.cmd_wait!
+/// Roc signature: U64, U64 => [Exited({ code : I32, stderr : Str, stdout : Str }), Failed(Str), Running, TimedOut]
+/// Refcounted fields are owned by the hosted function.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct HostCmdWaitArgs {
+    pub arg0: u64,
+    pub arg1: u64,
+}
+
+/// Arguments for Host.cmd_cancel!
+/// Roc signature: U64 => {}
+/// Refcounted fields are owned by the hosted function.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct HostCmdCancelArgs {
+    pub arg0: u64,
+}
+
 /// Arguments for Host.file_read!
 /// Roc signature: Str => [Failed(Str), Missing, Read(Str)]
 /// Refcounted fields are owned by the hosted function.
@@ -3710,6 +3936,8 @@ pub type HostAgentSteerResultTag = HostAgentAbortResultTag;
 pub type FinishedOrTimedOutFinished = AnonStruct953822ab4167a03e;
 pub type HostCmdRunArg0 = AnonStruct42040365edfe1659;
 pub type ExitedOrFailedOrTimedOutExited = AnonStructEd630ae9e00a1683;
+pub type HostCmdStartArg0 = AnonStruct42040365edfe1659;
+pub type ExitedOrFailedOrRunningOrTimedOutExited = AnonStructEd630ae9e00a1683;
 pub type HostFileWriteResult = HostAgentAbortResult;
 pub type HostFileWriteResultPayload = HostAgentAbortResultPayload;
 pub type HostFileWriteResultTag = HostAgentAbortResultTag;
@@ -3863,6 +4091,59 @@ pub struct AnonStruct42040365edfe1659Release;
 
 unsafe impl RocRelease<AnonStruct42040365edfe1659> for AnonStruct42040365edfe1659Release {
     unsafe fn release(value: AnonStruct42040365edfe1659, roc_host: &RocHost) {
+        unsafe { value.decref(roc_host); }
+    }
+}
+
+impl ExitedOrFailedOrRunningOrTimedOut {
+    /// Recursively decrement Roc-owned payloads.
+    ///
+    /// # Safety
+    /// `self` must own one live Roc reference for each refcounted payload.
+    pub unsafe fn decref(self, roc_host: &RocHost) {
+        let mut value = self;
+        let _ = roc_host;
+        match value.tag {
+            ExitedOrFailedOrRunningOrTimedOutTag::Exited => {
+                let payload = unsafe { value.take_payload_exited_unchecked() };
+                unsafe { payload.decref(roc_host); }
+            },
+            ExitedOrFailedOrRunningOrTimedOutTag::Failed => {
+                let payload = unsafe { value.take_payload_failed_unchecked() };
+                unsafe { payload.decref(roc_host); }
+            },
+            ExitedOrFailedOrRunningOrTimedOutTag::Running => {},
+            ExitedOrFailedOrRunningOrTimedOutTag::TimedOut => {},
+        }
+    }
+
+    /// Increment Roc-owned payloads.
+    ///
+    /// # Safety
+    /// `self` must point at live Roc allocations. The retained references must
+    /// be balanced by later decrefs.
+    pub unsafe fn incref(self, amount: isize) {
+        let value = self;
+        let _ = amount;
+        match value.tag {
+            ExitedOrFailedOrRunningOrTimedOutTag::Exited => {
+                let payload = unsafe { core::ptr::read(value.borrow_payload_exited_unchecked()) };
+                unsafe { payload.incref(amount); }
+            },
+            ExitedOrFailedOrRunningOrTimedOutTag::Failed => {
+                let payload = unsafe { core::ptr::read(value.borrow_payload_failed_unchecked()) };
+                unsafe { payload.incref(amount); }
+            },
+            ExitedOrFailedOrRunningOrTimedOutTag::Running => {},
+            ExitedOrFailedOrRunningOrTimedOutTag::TimedOut => {},
+        }
+    }
+}
+
+pub struct ExitedOrFailedOrRunningOrTimedOutRelease;
+
+unsafe impl RocRelease<ExitedOrFailedOrRunningOrTimedOut> for ExitedOrFailedOrRunningOrTimedOutRelease {
+    unsafe fn release(value: ExitedOrFailedOrRunningOrTimedOut, roc_host: &RocHost) {
         unsafe { value.decref(roc_host); }
     }
 }
@@ -4570,7 +4851,7 @@ impl AnonStruct10427c0c3771868b {
     pub unsafe fn decref(self, roc_host: &RocHost) {
         let value = self;
         unsafe { decref_list_of_anon_struct70d22d7d9b6ca56a(value.patches, roc_host); }
-        unsafe { decref_box_with(value.state as RocBox, core::mem::align_of::<AnonStruct681aab85326a2d30>(), true, Some(decref_box_payload_type51), roc_host); }
+        unsafe { decref_box_with(value.state as RocBox, core::mem::align_of::<AnonStruct681aab85326a2d30>(), true, Some(decref_box_payload_type52), roc_host); }
     }
 
     /// Increment Roc-owned fields.
@@ -4956,7 +5237,7 @@ pub unsafe fn decref_list_of_anon_struct8cb949139895e037(value: RocList<AnonStru
     unsafe { value.release_with::<AnonStruct8cb949139895e037Release>(roc_host); }
 }
 
-extern "C" fn decref_box_payload_type51(data_ptr: *mut c_void, roc_host: *mut RocHost) {
+extern "C" fn decref_box_payload_type52(data_ptr: *mut c_void, roc_host: *mut RocHost) {
     if data_ptr.is_null() || roc_host.is_null() {
         return;
     }
@@ -5117,6 +5398,22 @@ unsafe extern "C" {
     ///     unsafe { arg0.decref(roc_host); }
     /// The result is owned by Roc: return exactly one owned reference.
     pub fn roc_cmd_run(arg0: HostCmdRunArgs) -> ExitedOrFailedOrTimedOut;
+
+    /// Hosted symbol for Host.cmd_start!
+    /// Roc signature: { args : List(Str), cwd : Str, network : Bool, program : Str, readable : List(Str), sandbox : Bool, timeout_s : U64 } => U64
+    /// Owned arguments. Release each exactly once before returning, unless it is
+    /// moved into storage or into the result:
+    ///     unsafe { arg0.decref(roc_host); }
+    pub fn roc_cmd_start(arg0: HostCmdStartArgs) -> u64;
+
+    /// Hosted symbol for Host.cmd_wait!
+    /// Roc signature: U64, U64 => [Exited({ code : I32, stderr : Str, stdout : Str }), Failed(Str), Running, TimedOut]
+    /// The result is owned by Roc: return exactly one owned reference.
+    pub fn roc_cmd_wait(arg0: u64, arg1: u64) -> ExitedOrFailedOrRunningOrTimedOut;
+
+    /// Hosted symbol for Host.cmd_cancel!
+    /// Roc signature: U64 => {}
+    pub fn roc_cmd_cancel(arg0: u64);
 
     /// Hosted symbol for Host.file_read!
     /// Roc signature: Str => [Failed(Str), Missing, Read(Str)]

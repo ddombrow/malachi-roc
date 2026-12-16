@@ -339,3 +339,12 @@ details.chase-form textarea { min-height: 70px; }
 .chase .tune .fields { margin-top: 10px; }
 .chase .chase-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .chase .chase-head h2 { margin: 0; }
+.chase .steer { margin: 4px 0 14px; }
+.chase .steer h3 { margin: 0 0 6px; font-size: 13px; }
+.chase .steer textarea { width: 100%; min-height: 56px; margin: 0; }
+.chase .steer .spacer { flex: 1; }
+.chase .steer select, .chase .steer input.attempt { width: auto; margin: 0 0 0 4px; }
+.chase .steer input.attempt { max-width: 80px; }
+.chase .steer p.hint { margin: 6px 0 0; }
+ul.steers { list-style: none; margin: 0 0 8px; padding: 0; font-size: 13px; }
+ul.steers li { padding: 3px 0 3px 10px; border-left: 3px solid var(--accent); margin-bottom: 3px; white-space: pre-wrap; }

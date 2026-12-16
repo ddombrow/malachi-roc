@@ -1,4 +1,5 @@
 import pf.Agent
+import pf.Clock
 import pf.Cmd
 import pf.File
 import pf.JsonValue
@@ -55,6 +56,9 @@ Work := [].{
 		doing : Pages.Doing,
 		profiles : List(Profiles.Profile),
 		node : Workflow.Node,
+		## A model for this step's agents whatever their profile says (a
+		## chase's own); "" for none.
+		chosen_model : Str,
 	}
 
 	dir : Ctx, Pipeline.Item -> Str
@@ -84,6 +88,43 @@ Work := [].{
 			Err(CmdFailed(msg)) => Err(WorkFailed(msg))
 			Err(CmdTimedOut) => Err(WorkFailed("${spec.program} timed out after ${spec.timeout_s.to_str()}s"))
 		}
+
+	## `run!` for a command that takes a while: the pages stay live, saying
+	## `what` runs, and a steering note that ends the attempt interrupts it
+	## (it then fails with `cut_note`).
+	run_watched! : Ctx, Str, Cmd.Spec => Try(Cmd.Output, [WorkFailed(Str)])
+	run_watched! = |ctx, what, spec| {
+		doing = { ..ctx.doing, what: "${ctx.doing.what}: ${what}", since_ms: if ctx.doing.since_ms > 0 ctx.doing.since_ms else Clock.now_ms!({}) }
+		if ctx.serving Site.tick!(ctx.home, ctx.model, doing) else {}
+		job = Cmd.start!(spec)
+		var $cut = False
+		var $result = Err(WorkFailed("not started"))
+		var $waiting = True
+		while $waiting {
+			match job.wait_for!(1000) {
+				Err(Running) => {
+					if ctx.serving Site.glance!(ctx.home, ctx.model, doing) else {}
+					if !$cut and Site.cut!(ctx.home, ctx.doing.id) {
+						$cut = True
+						job.cancel!()
+					}
+				}
+				Ok(out) => {
+					$result = Ok(out)
+					$waiting = False
+				}
+				Err(CmdFailed(msg)) => {
+					$result = Err(WorkFailed(if $cut cut_note else msg))
+					$waiting = False
+				}
+				Err(CmdTimedOut) => {
+					$result = Err(WorkFailed("${spec.program} timed out after ${spec.timeout_s.to_str()}s"))
+					$waiting = False
+				}
+			}
+		}
+		$result
+	}
 
 	exec! : Cmd.Spec => Try(Str, [WorkFailed(Str)])
 	exec! = |spec|
@@ -389,14 +430,14 @@ Work := [].{
 	run_checks! : Ctx, Pipeline.Item, Str, Bool => Try({ passed : Bool, output : Str, tampered : List(Str) }, [WorkFailed(Str)])
 	run_checks! = |ctx, it, tree, missing| {
 		tampered = install_checks!(ctx, it, tree, missing)?
-		out = run!({ ..Cmd.new("bash", [".checks/check.sh"]), cwd: tree, sandbox: True, timeout_s: ctx.checks_timeout_s })?
+		out = run_watched!(ctx, "the checks are running", { ..Cmd.new("bash", [".checks/check.sh"]), cwd: tree, sandbox: True, timeout_s: ctx.checks_timeout_s })?
 		Ok({ passed: out.code == 0, output: "${out.stdout}${out.stderr}\n[exit ${out.code.to_str()}]\n", tampered })
 	}
 
 	## Run the project's quality gate in `tree`, sandboxed like the checks.
 	run_gate! : Ctx, Str => Try({ passed : Bool, output : Str }, [WorkFailed(Str)])
 	run_gate! = |ctx, tree| {
-		out = run!({ ..Cmd.new("bash", ["-c", ctx.gate]), cwd: tree, sandbox: True, timeout_s: ctx.checks_timeout_s })?
+		out = run_watched!(ctx, "the quality gate is running", { ..Cmd.new("bash", ["-c", ctx.gate]), cwd: tree, sandbox: True, timeout_s: ctx.checks_timeout_s })?
 		Ok({ passed: out.code == 0, output: "$ ${ctx.gate}\n${out.stdout}${out.stderr}\n[exit ${out.code.to_str()}]\n" })
 	}
 
@@ -415,7 +456,7 @@ Work := [].{
 		var $n = 0
 		while $n < (if chase.runs == 0 1 else chase.runs) and $failure == "" {
 			$n = $n + 1
-			out = run!({ ..Cmd.new("bash", ["-c", chase.bench]), cwd: tree, sandbox: True, timeout_s: ctx.checks_timeout_s })?
+			out = run_watched!(ctx, "benchmark run ${$n.to_str()} of ${chase.runs.to_str()}", { ..Cmd.new("bash", ["-c", chase.bench]), cwd: tree, sandbox: True, timeout_s: ctx.checks_timeout_s })?
 			$output = "${$output}$ ${chase.bench}   (run ${$n.to_str()})\n${out.stdout}${out.stderr}\n[exit ${out.code.to_str()}]\n\n"
 			if out.code != 0 {
 				$failure = "the benchmark failed (exit ${out.code.to_str()})"
@@ -533,7 +574,8 @@ Work := [].{
 	## in legion's home in its place) opens the
 	## system prompt, with the role's tools, on the profile the step's node
 	## gives the role.
-	start! : Ctx, Str, Str => Try(Agent, [WorkFailed(Str)])
+	## Start a role's agent in `cwd`; with it, the model it was given.
+	start! : Ctx, Str, Str => Try({ agent : Agent, model : Str }, [WorkFailed(Str)])
 	start! = |ctx, role, cwd| {
 		text = prompt!(ctx, role)?
 		profile =
@@ -543,7 +585,7 @@ Work := [].{
 			}
 		cfg = configure(ctx, role, profile, { ..Agent.config, cwd, session: False, role: without_comment(text), no_mcp: True })
 		match Agent.spawn!(cfg) {
-			Ok(a) => Ok(a)
+			Ok(agent) => Ok({ agent, model: cfg.model })
 			Err(SpawnFailed(msg)) => Err(WorkFailed("starting the ${role}: ${msg}"))
 		}
 	}
@@ -573,7 +615,7 @@ Work := [].{
 			..cfg,
 			tools: s.tools,
 			plan_mode: s.plan_mode,
-			model: if p.model != "" p.model else ctx.model,
+			model: if ctx.chosen_model != "" ctx.chosen_model else if p.model != "" p.model else ctx.model,
 			thinking: if p.thinking != "" p.thinking else s.thinking,
 			timeout_s: if p.timeout_s > 0 p.timeout_s else ctx.agent_timeout_s,
 			max_turns: p.max_turns,
@@ -592,30 +634,42 @@ Work := [].{
 
 	ask! : Ctx, Str, Str, Str => Try({ reply : Str, spent : Pipeline.Spent }, [WorkFailed(Str)])
 	ask! = |ctx, role, cwd, task| {
-		agent = start!(ctx, role, cwd)?
+		got = try_ask!(ctx, role, cwd, task)?
+		match got.reply {
+			Ok(reply) => Ok({ reply, spent: got.spent })
+			Err(why) => Err(WorkFailed("the ${role}: ${why}"))
+		}
+	}
+
+	## `ask!`, with what the run spent even when it failed or was stopped
+	## (`stopped_note`, `cut_note`).
+	try_ask! : Ctx, Str, Str, Str => Try({ reply : Try(Str, Str), spent : Pipeline.Spent }, [WorkFailed(Str)])
+	try_ask! = |ctx, role, cwd, task| {
+		{ agent, model } = start!(ctx, role, cwd)?
 		reply =
 			match agent.prompt!(task) {
-				Ok({}) => wait!(ctx, role, agent)
-				Err(PromptFailed(msg)) => Err(PromptFailed(msg))
+				Ok({}) =>
+					match wait!(ctx, role, agent, model) {
+						Ok(text) => Ok(text)
+						Err(PromptFailed(msg)) => Err(msg)
+						Err(RunFailed(msg)) => Err(msg)
+					}
+				Err(PromptFailed(msg)) => Err(msg)
 			}
 		spent = spent!(agent)
 		agent.close!()
-		match reply {
-			Ok(text) => Ok({ reply: text, spent })
-			Err(PromptFailed(msg)) => Err(WorkFailed("the ${role}: ${msg}"))
-			Err(RunFailed(msg)) => Err(WorkFailed("the ${role}: ${msg}"))
-		}
+		Ok({ reply, spent })
 	}
 
 	## Run a role's agent in `cwd` on `task`, asking for an answer that fits
 	## `spec`; the answer, or why there is none, comes with its reply.
 	ask_for! : Ctx, Str, Str, Str, Agent.AnswerSpec => Try({ reply : Str, answer : Try(JsonValue, [NoAnswer(Str)]), spent : Pipeline.Spent }, [WorkFailed(Str)])
 	ask_for! = |ctx, role, cwd, task, spec| {
-		agent = start!(ctx, role, cwd)?
+		{ agent, model } = start!(ctx, role, cwd)?
 		got =
 			match agent.prompt_for!(task, spec) {
 				Ok({}) =>
-					match wait!(ctx, role, agent) {
+					match wait!(ctx, role, agent, model) {
 						Ok(reply) => Ok({ reply, answer: agent.answer!(), spent: spent!(agent) })
 						Err(e) => Err(e)
 					}
@@ -631,48 +685,56 @@ Work := [].{
 
 	## Wait for the agent's run, keeping legion's pages live meanwhile when
 	## they are up.
-	wait! : Ctx, Str, Agent => Try(Str, [PromptFailed(Str), RunFailed(Str)])
-	wait! = |ctx, role, agent|
-		if !ctx.serving {
-			match agent.wait!() {
-				Ok(text) => Ok(text)
-				Err(RunFailed(msg)) => Err(RunFailed(msg))
+	wait! : Ctx, Str, Agent, Str => Try(Str, [PromptFailed(Str), RunFailed(Str)])
+	wait! = |ctx, role, agent, model| {
+		since_ms = if ctx.doing.since_ms > 0 ctx.doing.since_ms else Clock.now_ms!({})
+		# Its model's id, as a finished run shows it, until a reply names it.
+		given = (Str.split_first(model, "/").map_ok(|m| m.after)) ?? model
+		var $stopped = ""
+		var $result = Err(RunFailed("not started"))
+		var $waiting = True
+		while $waiting {
+			spent = spent!(agent)
+			doing = {
+				..ctx.doing,
+				what: "${ctx.doing.what}: the ${role} is working",
+				agent: role,
+				spent: { ..spent, model: if spent.model == "" given else spent.model },
+				since_ms,
 			}
-		} else {
-			doing = { ..ctx.doing, what: "${ctx.doing.what}: the ${role} is working", agent: role }
-			var $stopped = Site.watch!(ctx.home, ctx.model, doing)
-			if $stopped {
-				_ = agent.abort!()
-				{}
-			}
-			var $result = Err(RunFailed("not started"))
-			var $waiting = True
-			while $waiting {
-				match agent.wait_for!(1000) {
-					# A stopped agent's run ends like any other, with what it said
-					# so far: it is still a stopped run.
-					Ok(text) => {
-						$result = if $stopped Err(RunFailed(stopped_note)) else Ok(text)
-						$waiting = False
-					}
-					Err(RunFailed(msg)) => {
-						$result = Err(RunFailed(if $stopped stopped_note else msg))
-						$waiting = False
-					}
-					Err(TimedOut) =>
-						if Site.watch!(ctx.home, ctx.model, doing) and !$stopped {
-							$stopped = True
-							_ = agent.abort!()
-							{}
-						}
+			stop = ctx.serving and Site.watch!(ctx.home, ctx.model, doing)
+			if $stopped == "" {
+				$stopped = if stop stopped_note else if Site.cut!(ctx.home, ctx.doing.id) cut_note else ""
+				if $stopped != "" {
+					_ = agent.abort!()
+					{}
 				}
 			}
-			$result
+			match agent.wait_for!(1000) {
+				# A stopped agent's run ends like any other, with what it said
+				# so far: it is still a stopped run.
+				Ok(text) => {
+					$result = if $stopped != "" Err(RunFailed($stopped)) else Ok(text)
+					$waiting = False
+				}
+				Err(RunFailed(msg)) => {
+					$result = Err(RunFailed(if $stopped != "" $stopped else msg))
+					$waiting = False
+				}
+				Err(TimedOut) => {}
+			}
 		}
+		$result
+	}
 
 	## Why an agent's run failed when someone stopped it from its page.
 	stopped_note : Str
 	stopped_note = "stopped from its page"
+
+	## Why an agent or a command ended when a steering note ended the
+	## attempt.
+	cut_note : Str
+	cut_note = "ended early by a steering note"
 
 	## A role file's text without the provenance comment that opens it.
 	without_comment : Str -> Str

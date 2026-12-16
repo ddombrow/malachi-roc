@@ -10,6 +10,7 @@ crate-type = ["staticlib", "rlib"]
 
 [dependencies]
 malachi_roc_viewer = { path = "viewer" }
+libc = "0.2"
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "process", "io-util", "sync", "time", "macros", "signal", "fs", "net"] }
 
