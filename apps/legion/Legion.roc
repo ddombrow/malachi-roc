@@ -136,26 +136,94 @@ Legion := [].{
 	## (`File.append_at!`).
 	replay : Str -> { model : Model, problems : List(Str), length : U64 }
 	replay = |text| {
+		lines = Str.split_on(text, "\n")
+		whole = lines.take_first(lines.len() - 1)
+		# Roc's list update (`List.set`) copies the list in legion's build,
+		# so folding every entry into one model would copy every item per
+		# entry. Instead: the project-wide entries in order, setting each
+		# item's entries aside (with the workflows as they were); then each
+		# item's entries on a model of that item alone, appended (appending
+		# does not copy). Each item's entries only ever touch that item.
 		var $model = empty
 		var $problems = []
+		var $aside = []
 		var $line_no = 0
 		var $length = 0
-		lines = Str.split_on(text, "\n")
-		for line in lines.take_first(lines.len() - 1) {
+		for line in whole {
 			$line_no = $line_no + 1
 			$length = $length + line.count_utf8_bytes() + 1
 			if line != "" {
 				match Journal.decode(line) {
-					Ok(entry) =>
-						match apply($model, entry) {
-							Ok(next) => { $model = next }
-							Err(Refused(why)) => { $problems = $problems.append("line ${$line_no.to_str()}: ${why}") }
+					Ok(entry) => {
+						id = Journal.item_id(entry)
+						if id == "" {
+							match apply($model, entry) {
+								Ok(next) => { $model = next }
+								Err(Refused(why)) => { $problems = $problems.append({ line: $line_no, why }) }
+							}
+						} else {
+							# An item's project is the project's when it is created.
+							match entry {
+								Created(e) if workflow($model, e.workflow).is_ok() => { $model = with_repo($model, e.repo) }
+								_ => {}
+							}
+							$aside = $aside.append({ id, order: U64.from_str(id) ?? 0, line: $line_no, entry, workflows: $model.workflows })
 						}
-					Err(_) => { $problems = $problems.append("line ${$line_no.to_str()}: unreadable") }
+					}
+					Err(_) => { $problems = $problems.append({ line: $line_no, why: "unreadable" }) }
 				}
 			}
 		}
-		{ model: $model, problems: $problems, length: $length }
+		# Items in the order they were numbered (`next_id`); a line's place
+		# keeps each item's entries in journal order.
+		sorted = $aside.sort_with(|x, y|
+			if x.order < y.order Before
+			else if x.order > y.order After
+			else if x.id != y.id (if bytes_before(x.id, y.id) Before else After)
+			else if x.line < y.line Before
+			else if x.line > y.line After
+			else Same)
+		var $items = []
+		var $commits = []
+		var $one = empty
+		var $current = ""
+		for e in sorted {
+			if e.id != $current {
+				$items = $items.concat($one.items)
+				$commits = $commits.concat($one.commits)
+				$one = empty
+				$current = e.id
+			}
+			match apply({ ..$one, workflows: e.workflows }, e.entry) {
+				Ok(next) => { $one = next }
+				Err(Refused(why)) => { $problems = $problems.append({ line: e.line, why }) }
+			}
+		}
+		$items = $items.concat($one.items)
+		$commits = $commits.concat($one.commits)
+		ordered = $problems.sort_with(|x, y| if x.line < y.line Before else if x.line > y.line After else Same)
+		{
+			model: { ..$model, items: $items, commits: $commits },
+			problems: ordered.map(|p| "line ${p.line.to_str()}: ${p.why}"),
+			length: $length,
+		}
+	}
+
+	## Whether `a` sorts before `b`, byte by byte.
+	bytes_before : Str, Str -> Bool
+	bytes_before = |a, b| {
+		xs = a.to_utf8()
+		ys = b.to_utf8()
+		var $i = 0
+		while $i < xs.len() and $i < ys.len() {
+			x = xs.get($i) ?? 0
+			y = ys.get($i) ?? 0
+			if x != y {
+				return x < y
+			}
+			$i = $i + 1
+		}
+		xs.len() < ys.len()
 	}
 
 	## Apply a batch: all of it, or (at the first entry refused) none.
@@ -170,13 +238,45 @@ Legion := [].{
 
 	find : Model, Str -> Try(Pipeline.Item, [Refused(Str)])
 	find = |model, id|
-		match model.items.find_first(|it| it.id == id) {
-			Ok(it) => Ok(it)
+		match at(model, id) {
+			Ok(i) => model.items.get(i).map_err(|_| Refused("no item ${id}"))
 			Err(_) => Err(Refused("no item ${id}"))
 		}
 
+	## Where item `id` is in the list. Ids are numbered from 1 in order
+	## (`next_id`), so item N is at N - 1: a lookup costs nothing however
+	## many items there are, which keeps replaying a journal linear.
+	at : Model, Str -> Try(U64, [Missing])
+	at = |model, id|
+		match U64.from_str(id) {
+			Ok(n) if n >= 1 =>
+				match model.items.get(n - 1) {
+					Ok(it) if it.id == id => Ok(n - 1)
+					_ => scan(model, id)
+				}
+			_ => scan(model, id)
+		}
+
+	scan : Model, Str -> Try(U64, [Missing])
+	scan = |model, id| {
+		var $i = 0
+		for it in model.items {
+			if it.id == id {
+				return Ok($i)
+			}
+			$i = $i + 1
+		}
+		Err(Missing)
+	}
+
+	## Replace the item in place (the fold's model is its only owner, so
+	## nothing is copied).
 	put : Model, Pipeline.Item -> Model
-	put = |model, item| { ..model, items: model.items.map(|it| if it.id == item.id item else it) }
+	put = |model, item|
+		match at(model, item.id) {
+			Ok(i) => { ..model, items: model.items.set(i, item) ?? model.items }
+			Err(Missing) => model
+		}
 
 	change : Model, Str, (Pipeline.Item -> Try(Pipeline.Item, [Refused(Str)])) -> Try(Model, [Refused(Str)])
 	change = |model, id, f| {

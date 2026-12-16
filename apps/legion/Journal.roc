@@ -73,6 +73,28 @@ Journal := [].{
 		Str.join_with(fields.map(escape), "\t")
 	}
 
+	## The item an entry is about; "" for the project-wide ones.
+	item_id : Entry -> Str
+	item_id = |entry|
+		match entry {
+			Defined(_) => ""
+			Gated(_) => ""
+			Added(_) => ""
+			Chasing(e) => e.id
+			Measured(e) => e.id
+			Created(e) => e.id
+			Based(e) => e.id
+			Noted(e) => e.id
+			Fired(e) => e.id
+			Decided(e) => e.id
+			Committed(e) => e.id
+			Ran(e) => e.id
+			Checked(e) => e.id
+			Judged(e) => e.id
+			Paused(e) => e.id
+			At(e) => e.id
+		}
+
 	decode : Str -> Try(Entry, [BadEntry(Str)])
 	decode = |line| {
 		bad = Err(BadEntry(line))

@@ -217,7 +217,7 @@ main! = |args| {
 				([Created(_), ..], Ok(it)) => show!(after, it.id)
 				([Added(a), ..], _) => Stdout.line!("${a.repo}: added")
 				([Gated(g)], _) => Stdout.line!(if g.cmd == "" "${g.repo}: no quality gate" else "${g.repo}: quality gate `${g.cmd}`")
-				([entry, ..], _) => show!(after, id_of(entry))
+				([entry, ..], _) => show!(after, Journal.item_id(entry))
 				_ => Ok({})
 			}
 		Err(Refused(why)) => {
@@ -439,27 +439,6 @@ command = |model, args| {
 		_ => Err(Usage("unknown command: ${Str.join_with(args, " ")}"))
 	}
 }
-
-id_of : Journal.Entry -> Str
-id_of = |entry|
-	match entry {
-		Defined(_) => ""
-		Gated(_) => ""
-		Added(_) => ""
-		Chasing(e) => e.id
-		Measured(e) => e.id
-		Created(e) => e.id
-		Based(e) => e.id
-		Noted(e) => e.id
-		Fired(e) => e.id
-		Decided(e) => e.id
-		Committed(e) => e.id
-		Ran(e) => e.id
-		Checked(e) => e.id
-		Judged(e) => e.id
-		Paused(e) => e.id
-		At(e) => e.id
-	}
 
 show! : Legion.Model, Str => Try({}, _)
 show! = |model, id|
