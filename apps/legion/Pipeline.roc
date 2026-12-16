@@ -31,6 +31,22 @@ Pipeline := [].{
 	## A run of acceptance checks or of the repository's quality gate.
 	Checks : { gate : Bool, round : U64, passed : Bool, tampered : Bool }
 
+	## What a chase follows (`Bench`): the benchmark command, the selector of
+	## its number, the budget (millionths of a dollar, and tokens for runs
+	## priced at nothing; 0: none), how many times each measurement runs, the
+	## smallest gain kept (in hundredths of a percent), and the git pathspecs
+	## locked against change. `bench` is "" for an item that chases nothing.
+	Chase : { bench : Str, metric : Str, budget_micros : U64, tokens : U64, runs : U64, min_gain_bp : U64, lock : List(Str) }
+
+	no_chase : Chase
+	no_chase = { bench: "", metric: "", budget_micros: 0, tokens: 0, runs: 3, min_gain_bp: 200, lock: [] }
+
+	## A chase's measurement: the baseline (round 0) or an attempt, its
+	## number as text ("" when there was none), what came of it (baseline,
+	## kept, no gain, gate failed, tampered, no change, no result) and the
+	## attempt's idea.
+	Measure : { round : U64, value : Str, status : Str, note : Str }
+
 	## A verify or judge step's verdict on a round, by the step's node.
 	Verdict : { node : Str, round : U64, pass : Bool }
 
@@ -66,6 +82,8 @@ Pipeline := [].{
 		runs : List(Run),
 		checks : List(Checks),
 		verdicts : List(Verdict),
+		chase : Chase,
+		measures : List(Measure),
 		decisions : List(Decision),
 		transitions : List(Transition),
 	}
@@ -94,6 +112,8 @@ Pipeline := [].{
 		runs: [],
 		checks: [],
 		verdicts: [],
+		chase: no_chase,
+		measures: [],
 		decisions: [],
 		transitions: [],
 	}
@@ -267,6 +287,9 @@ Pipeline := [].{
 				_ => {}
 			}
 		}
+		if nodes.any(|n| n.kind == Chase) and !it.measures.any(|m| m.status == "kept") {
+			$problems = $problems.append("no attempt improved the benchmark")
+		}
 		for n in nodes {
 			if n.kind == Verify {
 				match verdict(it, n.name, it.round) {
@@ -286,6 +309,58 @@ Pipeline := [].{
 		}
 		$problems
 	}
+
+	## Whether the item chases a benchmark.
+	chasing : Item -> Bool
+	chasing = |it| it.chase.bench != ""
+
+	## The number to beat: the last kept attempt's, else the baseline's.
+	best : Item -> Try(Measure, [NotFound])
+	best = |it| {
+		var $found = Err(NotFound)
+		for m in it.measures {
+			if m.status == "baseline" or m.status == "kept" {
+				$found = Ok(m)
+			}
+		}
+		$found
+	}
+
+	## What the chase's runs spent since a human last sent it back to chase
+	## more (a revise at its result review gives it its budget again).
+	spent_since_decision : Item -> { cost_micros : U64, tokens : U64, attempts : U64 }
+	spent_since_decision = |it| {
+		# A retry after a failure, or an approval, is no new budget.
+		from =
+			match it.decisions.keep_if(|d| d.checkpoint == OnResult and d.choice == Revise).last() {
+				Ok(d) => d.round + 1
+				Err(_) => 0
+			}
+		var $cost = 0
+		var $tokens = 0
+		for r in it.runs {
+			if r.round >= from {
+				$cost = $cost + r.spent.cost_micros
+				$tokens = $tokens + r.spent.tokens
+			}
+		}
+		{ cost_micros: $cost, tokens: $tokens, attempts: it.measures.count_if(|m| m.round >= from and m.status != "baseline") }
+	}
+
+	## Whether the chase's budget is spent: its dollars, or its tokens, or
+	## (with neither priced) its attempts' safety cap.
+	budget_spent : Item -> Bool
+	budget_spent = |it| {
+		s = spent_since_decision(it)
+		c = it.chase
+		(c.budget_micros > 0 and s.cost_micros >= c.budget_micros)
+		or (c.tokens > 0 and s.tokens >= c.tokens)
+		or s.attempts >= max_attempts
+	}
+
+	## However cheap the runs, a chase stops after this many attempts.
+	max_attempts : U64
+	max_attempts = 50
 
 	latest_checks : Item, Bool -> Try(Checks, [NotFound])
 	latest_checks = |it, gate| {

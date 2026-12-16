@@ -70,6 +70,7 @@ impl World {
             .current_dir(&self.dir)
             .env("PATH", path)
             .env("FAKE_MALACHI_SCRIPT", &self.script)
+            .env("LEGION_WORKTREES", self.dir.join("trees"))
             .env_remove("MALACHI")
             .envs(GIT_ENV.iter().copied())
             .output()
@@ -389,4 +390,106 @@ fn failing_gate_sends_the_round_back() {
     assert!(w.task("verifier", 1).contains("quality gate (`bash lint.sh`) failed; output: .legion/gate-1.txt"), "{}", w.task("verifier", 1));
     assert!(w.task("builder", 2).contains("quality gate (`bash lint.sh`) failed"), "{}", w.task("builder", 2));
     assert!(w.task("verifier", 2).contains("quality gate (`bash lint.sh`) passed"));
+}
+
+/// A chase: a baseline, then attempts until the budget is spent, each kept
+/// only if the benchmark's files are untouched, the gate passes and the
+/// number improves by the smallest gain; the kept ones are commits.
+#[test]
+fn chase_keeps_only_real_improvements() {
+    // The "benchmark" prints Go's format with the cost in cost.txt.
+    let set_cost = |c: &str, idea: &str| json!({ "write": { "cost.txt": format!("{c}\n") }, "reply": format!("Tried it.\n\nIdea: {idea}\nCommit: {idea}") });
+    let w = World::new("chase", json!({
+        "chaser": [
+            set_cost("900", "cache the parse"),
+            set_cost("890", "inline a helper"),
+            { "write": { "bench.sh": "echo BenchmarkWork-8 100 1 ns/op\n" }, "reply": "Idea: make the benchmark cheaper" },
+            set_cost("BROKEN", "skip validation"),
+            { "reply": "Nothing more to try.\n\nIdea: none" },
+            { "reply": "Idea: none" }, { "reply": "Idea: none" }, { "reply": "Idea: none" }, { "reply": "Idea: none" }, { "reply": "Idea: none" },
+        ],
+    }));
+    std::fs::write(w.repo.join("cost.txt"), "1000\n").unwrap();
+    std::fs::write(w.repo.join("bench.sh"), "echo \"BenchmarkWork-8   100   $(cat cost.txt) ns/op\"\n").unwrap();
+    std::fs::write(w.repo.join("lint.sh"), "! grep -q BROKEN cost.txt\n").unwrap();
+    w.git(&["add", "."]);
+    w.git(&["commit", "-q", "-m", "Bench"]);
+    let repo = w.repo.to_str().unwrap();
+    w.legion(&["gate", repo, "bash lint.sh"]);
+    w.legion(&["chase", "--budget=0.005", "--runs=2", "--lock=bench.sh", repo, "bash bench.sh", "Make", "the", "work", "cheaper"]);
+    w.run();
+    let shown = w.show();
+    assert!(shown.contains("result_review (chase), round 6: waiting for a human"), "{shown}");
+    assert!(shown.contains("budget spent: $0.005 of $0.005 · 500 tokens, 5 attempts"), "{shown}");
+    assert!(shown.contains("best 900 ns/op (+10% on 1000), 1 kept of 5 attempts"), "{shown}");
+    assert!(shown.contains("#2 no gain 890 (+1.1%): inline a helper"), "{shown}");
+
+    // Only the real improvement is a commit; the files are as it left them.
+    let log = w.git(&["log", "--format=%s", "main..legion/1"]);
+    assert_eq!(log.trim(), "cache the parse", "{log}");
+    assert_eq!(w.git(&["show", "legion/1:cost.txt"]).trim(), "900");
+    assert!(w.git(&["show", "legion/1:bench.sh"]).contains("cat cost.txt"));
+
+    // The chaser heard the history.
+    let fifth = w.task("chaser", 5);
+    assert!(fifth.contains("Best so far, to beat: 900"), "{fifth}");
+    assert!(fifth.contains("attempt 1: kept 900: cache the parse"), "{fifth}");
+    assert!(fifth.contains("attempt 2: no gain 890: inline a helper"), "{fifth}");
+    assert!(fifth.contains("attempt 3: tampered: make the benchmark cheaper (changed locked bench.sh)"), "{fifth}");
+    assert!(fifth.contains("attempt 4: gate failed: skip validation"), "{fifth}");
+
+    // Revise: chase on, with the budget again and the note for the chaser.
+    w.legion(&["decide", "1", "revise", "try the allocator"]);
+    w.run();
+    let shown = w.show();
+    assert!(shown.contains("result_review (chase), round 12: waiting for a human"), "{shown}");
+    assert!(w.task("chaser", 6).contains("try the allocator"), "{}", w.task("chaser", 6));
+
+    w.legion(&["decide", "1", "approve"]);
+    w.run();
+    assert!(w.show().contains("accepted"), "{}", w.show());
+    assert_eq!(w.git(&["log", "--format=%s", "main..legion/1"]).trim(), "cache the parse");
+}
+
+/// A project can be added before any work order; adding it again is a
+/// no-op, and its gate is detected once.
+#[test]
+fn a_project_is_added_on_its_own() {
+    let w = World::new("add", json!({}));
+    std::fs::write(w.repo.join("justfile"), "test:\n  bash greet.sh\n").unwrap();
+    w.git(&["add", "."]);
+    w.git(&["commit", "-q", "-m", "Recipes"]);
+    let repo = w.repo.to_str().unwrap();
+    let out = w.legion(&["add", repo]);
+    assert!(out.contains("quality gate `just test`") && out.contains(": added"), "{out}");
+    assert!(w.legion(&["add", repo]).contains("is already a project"));
+    assert!(w.legion(&["gate", repo]).contains("quality gate `just test`"));
+    assert!(w.legion(&["show"]).contains("no items"));
+}
+
+/// Worktrees live outside legion's home (and so outside any repository the
+/// home is in); the item's `wt` links to its worktree.
+#[test]
+fn worktrees_live_outside_the_home() {
+    let w = World::new("trees", json!({ "scout": [scout()], "spec": [spec()], "checker": [checker("hello world")] }));
+    w.start(REQUEST);
+    let link = w.home.join("items/1/wt");
+    let real = std::fs::read_link(&link).expect("wt is a link");
+    assert!(real.starts_with(w.dir.join("trees")), "{}", real.display());
+    assert!(!real.starts_with(&w.home));
+    assert!(real.join("greet.sh").exists());
+    assert!(w.show().contains("spec_review (build), round 0: waiting for a human"), "{}", w.show());
+}
+
+/// Work starts from the last commit; starting it with uncommitted changes
+/// says what it leaves out.
+#[test]
+fn uncommitted_changes_are_named_at_start() {
+    let w = World::new("dirty", json!({ "scout": [scout()] }));
+    std::fs::write(w.repo.join("greet.sh"), "echo changed\n").unwrap();
+    std::fs::write(w.repo.join("new.txt"), "x\n").unwrap();
+    let out = w.legion(&["new", w.repo.to_str().unwrap(), REQUEST]);
+    assert!(out.contains("warning: It starts from the last commit, without your uncommitted changes: greet.sh, new.txt."), "{out}");
+    let clean = World::new("clean", json!({}));
+    assert!(!clean.legion(&["new", clean.repo.to_str().unwrap(), REQUEST]).contains("warning"));
 }

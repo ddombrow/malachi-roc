@@ -1,5 +1,7 @@
 import pf.JsonValue
 import Answers
+import Bench
+import Chases
 import Journal
 import Pipeline
 import Site
@@ -35,6 +37,7 @@ Steps := [].{
 				Build => build!(ctx, item)?
 				Verify => verify!(ctx, item)?
 				Judge => review!(ctx, item)?
+				Chase => chase!(ctx, item)?
 				_ => return Err(WorkFailed("nothing runs at ${item.state}"))
 			}
 		Ok(based.concat(rest))
@@ -65,6 +68,10 @@ Steps := [].{
 	## The commit an accepted result asked for, on the item's branch.
 	commit! : Work.Ctx, Pipeline.Item, { override : Bool, reason : Str } => Try(List(Journal.Entry), [WorkFailed(Str)])
 	commit! = |ctx, it, c| {
+		# A chase commits each attempt it keeps as it goes.
+		if Pipeline.chasing(it) {
+			return Ok([Committed({ id: it.id })])
+		}
 		message = Answers.commit_message({
 			id: it.id,
 			request: it.request,
@@ -321,6 +328,129 @@ Steps := [].{
 			feedback = "The previous round did not pass verification.\n\nAcceptance checks: ${pass_fail(checks.passed)} (output: .legion/checks-${round}.txt)\n${gate.feedback}${you_tampered}\nThe verifier's verdict:\n\n${said}"
 			Ok(head.concat([Noted({ id: it.id, feedback }), Fired({ id: it.id, trigger: "failed", note: v.summary })]))
 		}
+	}
+
+	# ---- chasing a benchmark ---------------------------------------------
+
+	## Round 0 measures the baseline; every later round is one attempt: the
+	## chaser changes the code, legion commits it, and keeps it only if no
+	## locked file changed, the gate passes and the benchmark improves by
+	## the chase's smallest gain; otherwise the commit goes. Once the budget
+	## is spent the chase is done.
+	chase! : Work.Ctx, Pipeline.Item => Try(List(Journal.Entry), [WorkFailed(Str)])
+	chase! = |ctx, it| {
+		c = it.chase
+		if c.bench == "" {
+			return Err(WorkFailed("item ${it.id} has no benchmark to chase"))
+		}
+		tree = Work.wt(ctx, it)
+		round = it.round.to_str()
+		log = "${Work.logs_dir(ctx, it)}/bench-${round}.txt"
+		measured = |value, status, note| Measured({ id: it.id, measure: { round: it.round, value, status, note } })
+		go_on = Fired({ id: it.id, trigger: "continue", note: "" })
+		if it.round == 0 {
+			b = Work.run_bench!(ctx, tree, c)?
+			Work.write!(log, b.output)?
+			Work.undo!(ctx, it)?
+			match b.value {
+				# The baseline's note is the number's unit.
+				Ok(v) => Ok([measured(Bench.fixed(v.value, 4), "baseline", v.unit), go_on])
+				Err(NoResult(why)) => Err(WorkFailed("legion cannot read the benchmark on the base commit: ${why}. Output: ${log}"))
+			}
+		} else if Pipeline.budget_spent(it) {
+			attempts = Pipeline.spent_since_decision(it).attempts
+			Ok([Fired({ id: it.id, trigger: "done", note: "budget spent: ${Chases.spent(it)}, ${attempts.to_str()} attempts" })])
+		} else {
+			(best, unit) =
+				match (Pipeline.best(it), it.measures.find_first(|m| m.status == "baseline")) {
+					(Ok(b), Ok(base)) => (F64.from_str(b.value) ?? 0.0, base.note)
+					_ => return Err(WorkFailed("item ${it.id} has no baseline to beat"))
+				}
+			got = Work.ask!(ctx, "chaser", tree, chase_task(it, best, unit))?
+			Work.write!("${Work.logs_dir(ctx, it)}/chaser-${round}.md", got.reply)?
+			ran = Ran({ id: it.id, role: "chaser", round: it.round, ok: True, spent: got.spent })
+			idea = said_line(got.reply, "Idea:")
+			subject = said_line(got.reply, "Commit:")
+			note = if idea != "" idea else subject
+			touched = Work.locked_changes!(ctx, it, c.lock)?
+			if !touched.is_empty() {
+				Work.undo!(ctx, it)?
+				return Ok([ran, measured("", "tampered", "${note} (changed locked ${Str.join_with(touched, ", ")})"), go_on])
+			}
+			if !Work.changed!(ctx, it)? {
+				return Ok([ran, measured("", "no change", note), go_on])
+			}
+			# Commit the attempt first: whatever measuring leaves behind is not
+			# part of it.
+			Work.commit!(ctx, it, if subject != "" subject else if idea != "" idea else "Attempt ${round}")?
+			gate =
+				if ctx.gate == "" {
+					{ passed: True, entries: [] }
+				} else {
+					g = Work.run_gate!(ctx, tree)?
+					Work.write!("${Work.logs_dir(ctx, it)}/gate-${round}.txt", g.output)?
+					{ passed: g.passed, entries: [Checked({ id: it.id, gate: True, round: it.round, passed: g.passed, tampered: False })] }
+				}
+			if !gate.passed {
+				Work.drop_commit!(ctx, it)?
+				return Ok([ran].concat(gate.entries).concat([measured("", "gate failed", note), go_on]))
+			}
+			b = Work.run_bench!(ctx, tree, c)?
+			Work.write!(log, b.output)?
+			result =
+				match b.value {
+					Err(NoResult(why)) => {
+						Work.drop_commit!(ctx, it)?
+						measured("", "no result", "${note} (${why})")
+					}
+					Ok(v) => {
+						text = Bench.fixed(v.value, 4)
+						if Bench.gain(best, v.value, unit) * 100.0 >= c.min_gain_bp.to_f64() {
+							Work.undo!(ctx, it)?
+							measured(text, "kept", note)
+						} else {
+							Work.drop_commit!(ctx, it)?
+							measured(text, "no gain", note)
+						}
+					}
+				}
+			Ok([ran].concat(gate.entries).concat([result, go_on]))
+		}
+	}
+
+	## What the chaser is told: the goal, the benchmark, the number to beat
+	## and every earlier attempt.
+	chase_task : Pipeline.Item, F64, Str -> Str
+	chase_task = |it, best, unit| {
+		c = it.chase
+		direction = if Bench.higher_better(unit) "higher" else "lower"
+		baseline = (it.measures.find_first(|m| m.status == "baseline").map_ok(|m| m.value)) ?? ""
+		follows = if c.metric == "" "its number" else c.metric
+		gain = Bench.fixed(c.min_gain_bp.to_f64() / 100.0, 2)
+		attempts =
+			it.measures
+				.keep_if(|m| m.status != "baseline")
+				.map(|m| {
+					at = if m.value == "" "" else " ${m.value}"
+					"- attempt ${m.round.to_str()}: ${m.status}${at}: ${m.note}"
+				})
+		history = if attempts.is_empty() "None yet: this is the first." else Str.join_with(attempts.take_last(40), "\n")
+		locked = if c.lock.is_empty() "" else "\nLocked (never change these; git pathspecs): ${Str.join_with(c.lock, ", ")}"
+		feedback = if it.feedback == "" "" else "\n\n${it.feedback}"
+		"Goal: ${it.request}\n\nBenchmark: `${c.bench}`, run from the repository root. legion follows ${follows} (${unit}, ${direction} is better), the median of ${c.runs.to_str()} runs.\nBaseline: ${baseline}. Best so far, to beat: ${Bench.show(best)}. legion keeps a change only if it improves on that by at least ${gain}%.${locked}\n\nEarlier attempts:\n${history}\n\nThis is attempt ${it.round.to_str()}.${feedback}"
+	}
+
+	## The text after `label` on the reply's last line starting with it.
+	said_line : Str, Str -> Str
+	said_line = |reply, label| {
+		var $found = ""
+		for line in Str.split_on(reply, "\n") {
+			t = line.trim().replace_each("`", "")
+			if t.starts_with(label) {
+				$found = t.drop_prefix(label).trim()
+			}
+		}
+		$found
 	}
 
 	# ---- final review ----------------------------------------------------

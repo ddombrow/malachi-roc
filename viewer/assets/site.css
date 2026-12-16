@@ -300,3 +300,35 @@ button:not(.small) { height: 34px; display: inline-flex; align-items: center; ju
 .picker button.dir.up .name::before { content: ""; }
 .picker button.dir.repo .name { font-weight: 600; }
 .picker button.dir .kind { margin-left: auto; }
+/* A benchmark chase: its number, chart and attempts; the form that starts one. */
+section.chase { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px 18px; margin-bottom: 18px; }
+section.chase h2 { margin: 0 0 6px; }
+section.chase .bench { margin: 0 0 8px; font-size: 12.5px; color: var(--muted); overflow-x: auto; white-space: nowrap; }
+.chase-sum { margin: 0 0 10px; }
+.chase-sum .gain { color: var(--muted); }
+.chase-sum .gain.up { color: var(--ok); font-weight: 600; }
+.chase-chart { width: 100%; height: 150px; display: block; margin-bottom: 10px; border-bottom: 1px solid var(--line); }
+.chase-chart text { font-size: 10px; fill: var(--muted); font-family: var(--mono); }
+.chase-chart .best { fill: none; stroke: var(--ok); stroke-width: 2; vector-effect: non-scaling-stroke; }
+.chase-chart circle.kept { fill: var(--ok); }
+.chase-chart circle.tried { fill: var(--panel); stroke: var(--muted); stroke-width: 1.5; vector-effect: non-scaling-stroke; }
+ul.attempts { list-style: none; margin: 0; padding: 0; font-family: var(--mono); font-size: 12px; max-height: 320px; overflow-y: auto; }
+ul.attempts li { padding: 3px 0 3px 10px; border-left: 3px solid var(--line); margin-bottom: 2px; }
+ul.attempts li.kept { border-left-color: var(--ok); }
+ul.attempts li.no-gain { color: var(--muted); }
+ul.attempts li.undone { color: var(--muted); border-left-color: var(--bad); }
+details.chase-form > summary { cursor: pointer; list-style: none; }
+details.chase-form > summary::-webkit-details-marker { display: none; }
+details.chase-form > summary h2 { display: inline; }
+details.chase-form > summary h2::before { content: "▸ "; color: var(--muted); }
+details.chase-form[open] > summary h2::before { content: "▾ "; }
+details.chase-form .fields { margin: 10px 0; }
+details.chase-form textarea { min-height: 70px; }
+.picker .where { justify-content: space-between; }
+.picker .where .hint { margin: 0; white-space: nowrap; }
+.picker .where button { flex: none; padding: 3px 12px; }
+.gate-now { margin: 8px 0 0; font-size: 12.5px; }
+.gate-now code { font-family: var(--mono); background: var(--bg); border: 1px solid var(--line); border-radius: 4px; padding: 1px 5px; }
+.uncommitted { border: 1px solid var(--warn); border-left-width: 4px; background: var(--panel); border-radius: 8px; padding: 10px 14px; margin-bottom: 18px; font-size: 13px; }
+.uncommitted b { color: var(--warn); }
+.uncommitted .mono { font-size: 12px; }

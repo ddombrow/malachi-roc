@@ -115,6 +115,7 @@ Profiles := [].{
 			WriteChecks => ["checker"]
 			Build => ["builder"]
 			Verify => ["verifier"]
+			Chase => ["chaser"]
 			Judge => {
 				role = Workflow.attr(n.attrs, "role")
 				[if role == "" "reviewer" else role]

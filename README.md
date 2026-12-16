@@ -221,7 +221,7 @@ The pages follow legion's web UI (its layout and stylesheet, as
 `viewer/assets/site.css`): a sidebar with the project switcher and the
 work orders, and beside it the overview (`/`: a card per project, with
 what waits for you there), a project (`/projects/<n>`: its form for a new
-work order), the form for a new project (`/new`, with a picker for the folders on
+work order), the page that adds a project (`/new`, with a picker for the folders on
 legion's machine, git repositories marked; it opens beside the directory
 legion runs in and remembers where it was in `.legion/browse`), or an item
 (`/items/<id>`): the checkpoint it waits at (approve, revise with a
@@ -305,6 +305,8 @@ How it is built:
 - `Limits.roc`: usage and rate limits in a failed step's error, and how
   long to wait them out.
 - `Gate.roc`: a project's quality gate, and detecting it.
+- `Bench.roc`: benchmark output (Go, cargo, hyperfine) read into numbers;
+  `Chases.roc`: a chase's settings and how it reads for people.
 
 ### Quality gate
 
@@ -325,8 +327,50 @@ empty is none). legion runs it:
   does, and a failing gate sends the round back to the builder with it.
 
 It runs sandboxed like the checks, with no network, so it must work from
-what is on disk; gitignored dependency directories are not linked into
-worktrees yet.
+what is on disk: malachi's sandbox reads `~/.cargo` and `~/.rustup` and
+writes cargo's registry and Go's caches, so dependencies already fetched
+build offline; gitignored ones in the repository (`node_modules`) are not
+linked into worktrees yet.
+
+Worktrees and scratch checkouts live outside legion's home, under
+`$LEGION_WORKTREES` (default `~/.cache/legion/worktrees/<home>/`), and
+`items/<id>/wt` links to the worktree: with legion's home inside a
+repository, tools that search parent directories (cargo's workspaces,
+`go.work`) would otherwise find that repository's.
+
+### Chasing a benchmark
+
+A work order can chase a benchmark instead of building to a spec: the
+built-in `chase` workflow. An agent (the `chaser` role) tries one change
+after another to improve a number, and legion measures each itself, until
+the budget is spent; then it waits at a result review.
+
+    legion chase --budget=5 [--tokens=N] [--metric="BenchmarkParse ns/op"] \
+                 [--runs=3] [--min-gain=2] [--lock=PATHSPEC]... \
+                 REPO "go test -run='^$' -bench=. ./..." Make parsing faster
+
+or the project page's **Chase a benchmark** form. legion reads the output
+of `go test -bench`, `cargo bench` (libtest and criterion) and `hyperfine`
+(`Bench.roc`); `--metric` picks a benchmark by name and/or a unit, and
+several results become their geometric mean. Units say which way is better
+(rates up, time, bytes and allocations down).
+
+- Round 0 measures the baseline on the base commit (after the gate's
+  preflight). Every later round is one attempt: the chaser changes the
+  code; legion commits it, then keeps it only if no locked file changed
+  (Go's `*_test.go`, cargo's `benches/`, and `--lock` pathspecs), the gate
+  passes, and the median of `--runs` runs beats the best so far by
+  `--min-gain` percent. Otherwise the commit is dropped. Each attempt is
+  journaled (`measured`: its number, kept, no gain, gate failed, tampered,
+  no change or no result) and the chaser is told every earlier one.
+- The budget is dollars (from the cost malachi reports per run), with
+  `--tokens` for providers that price runs at nothing, and at most 50
+  attempts whatever the price. It is checked before each attempt, so the
+  last one can go over by its own cost.
+- At the result review, approve keeps the branch as it is (one commit per
+  kept attempt); revise chases on with the budget again, the note going to
+  the chaser; reject ends it. The item page charts every measurement and
+  lists the attempts (`Chases.roc`).
 
 ### Workflows and agent profiles
 
@@ -372,8 +416,9 @@ Where it differs from legion:
   the tree an agent works in (never committed), and the scout, spec agent
   and check writer work in scratch checkouts whose code changes are thrown
   away, where legion gives agents read-only roots of their own.
-- Projects are not configured: each repository items were started in is
-  one, numbered in the order it first appears.
+- A project is just a repository: added on its own (`legion add REPO`, or
+  the New project page) or by its first work order, numbered in the order
+  it first appears (`project` journal entries).
 - Models and caps come from agent profiles, assigned per workflow step
   (above), instead of legion's tiers; one step at a time across items.
   Each run's model, turns, tokens, cost and time

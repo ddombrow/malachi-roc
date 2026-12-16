@@ -1,6 +1,8 @@
 import pf.Html as H
 import pf.Datastar as D
 import pf.JsonValue
+import Bench
+import Chases
 import Legion
 import Pipeline
 import Profiles
@@ -67,22 +69,13 @@ Pages := [].{
 
 	# ---- projects ----------------------------------------------------------
 
-	## A project: legion's projects are configured; here they are the
-	## repositories items were started in, numbered in the order they first
-	## appear (the journal only grows, so the numbers hold).
+	## A project: a repository, added on its own or by its first work
+	## order, numbered in the order it first appeared (`Legion.Model.repos`).
 	Project : { n : U64, name : Str, repo : Str, items : List(Pipeline.Item) }
 
 	projects : Legion.Model -> List(Project)
-	projects = |model| {
-		var $ps = []
-		for it in model.items {
-			match $ps.find_first(|p| p.repo == it.repo) {
-				Ok(_) => { $ps = $ps.map(|p| if p.repo == it.repo { ..p, items: p.items.append(it) } else p) }
-				Err(_) => { $ps = $ps.append({ n: $ps.len() + 1, name: base_name(it.repo), repo: it.repo, items: [it] }) }
-			}
-		}
-		$ps
-	}
+	projects = |model|
+		model.repos.map_with_index(|repo, i| { n: i + 1, name: base_name(repo), repo, items: model.items.keep_if(|it| it.repo == repo) })
 
 	project_of : Legion.Model, Pipeline.Item -> Try(Project, [NotFound])
 	project_of = |model, it| projects(model).find_first(|p| p.repo == it.repo)
@@ -152,8 +145,33 @@ Pages := [].{
 	# ---- a project ("/projects/<n>") and a new one ("/new") -----------------
 
 	## A project's page: the form for a new work order in its repository.
-	project : Legion.Model, Project, Doing -> Str
-	project = |model, p, doing| {
+	## What a work order started now leaves out, for its confirmation: ""
+	## when the repository has no uncommitted changes.
+	left_out : List(Str) -> Str
+	left_out = |files|
+		if files.is_empty() "" else " It starts from the last commit, without your uncommitted changes: ${some(files)}."
+
+	## A few of the files, and how many more.
+	some : List(Str) -> Str
+	some = |files| {
+		shown = Str.join_with(files.take_first(6), ", ")
+		more = files.len() - files.take_first(6).len()
+		if more > 0 "${shown} and ${more.to_str()} more" else shown
+	}
+
+	## A warning, on a project's page, that its repository has uncommitted
+	## changes, which work orders will not see.
+	uncommitted : List(Str) -> H.Html
+	uncommitted = |files|
+		H.when(!files.is_empty(), H.div([H.class("uncommitted")], [
+			H.b([], [H.text("Uncommitted changes. ")]),
+			H.text("Work orders start from the repository's last commit, so they will not see: "),
+			H.span([H.class("mono")], [H.text(some(files))]),
+			H.text(". Commit what the work needs first."),
+		]))
+
+	project : Legion.Model, Project, List(Str), Doing -> Str
+	project = |model, p, dirty, doing| {
 		request = D.signal("newrequest${Legion.next_id(model)}")
 		post = D.post(["act", "newin", p.n.to_str(), request.name])
 		form = H.section([H.class("workorder"), D.init_text(request), D.init_text(flow_signal)], [
@@ -162,7 +180,46 @@ Pages := [].{
 			flow_picker(model),
 			request_box(request, post, D.blank(request)),
 		])
-		frame(model, Some(p), "", doing, H.many([form, gate_form(model, p), waiting_you(model, p.items)]))
+		frame(model, Some(p), "", doing, H.many([uncommitted(dirty), form, chase_form(p, Legion.gate(model, p.repo) ?? ""), gate_form(model, p), waiting_you(model, p.items)]))
+	}
+
+	## What legion runs as the gate now, said plainly.
+	gate_now : Str -> H.Html
+	gate_now = |cmd|
+		if cmd == "" {
+			H.span([H.class("hint")], [H.text("legion runs no gate for this project.")])
+		} else {
+			H.span([H.class("hint")], [H.text("legion runs "), H.code([], [H.text(cmd)]), H.text(".")])
+		}
+
+	## A work order that chases a benchmark (`Site` starts it from these).
+	chase_form : Project, Str -> H.Html
+	chase_form = |p, gate| {
+		n = p.n.to_str()
+		sig = |name| D.signal("chase${name}${n}")
+		field = |label, control, hint| H.label([H.class("field")], [H.span([H.class("name")], [H.text(label)]), control, H.span([H.class("hint")], [H.text(hint)])])
+		input = |name, holder| H.input([D.bind(sig(name)), H.placeholder(holder)])
+		names = ["bench", "metric", "budget", "tokens", "gain", "lock", "goal"]
+		H.details([H.class("workorder chase-form"), D.preserve("open")].concat(names.map(|name| D.init_text(sig(name)))), [
+			H.summary([], [H.h2([], [H.text("Chase a benchmark")])]),
+			H.p([H.class("in")], [
+				H.text("An agent tries one change after another to improve a benchmark's number, until the budget is spent. legion measures each itself (the median of 3 runs) and keeps it, as a commit, only if the quality gate passes, the benchmark's own files are untouched and the number improves by the smallest gain; then you review what was kept."),
+			]),
+			H.div([H.class("fields")], [
+				field("benchmark command", H.input([H.class("mono"), D.bind(sig("bench")), H.placeholder("go test -run='^$' -bench=. ./...")]), "go test -bench, cargo bench or hyperfine, run from the repository root"),
+				field("number to follow", input("metric", "default: every result, in the first one's unit"), "a benchmark's name and/or a unit, such as BenchmarkParse ns/op"),
+				field("budget", input("budget", "dollars, such as 5"), "USD for the whole chase"),
+				field("token cap", input("tokens", "none"), "for providers that price runs at nothing"),
+				field("smallest gain", input("gain", "default: 2"), "percent; smaller changes are noise"),
+				field("locked files", H.input([H.class("mono"), D.bind(sig("lock")), H.placeholder("default: Go's *_test.go, cargo's benches/")]), "more git pathspecs the agent may not change, space-separated"),
+			]),
+			H.textarea([D.bind(sig("goal")), H.placeholder("The goal, for the agent: what to make faster or smaller, and anything it must not do.")], []),
+			H.p([H.class("gate-now")], [H.text("Quality gate: "), gate_now(gate), H.span([H.class("hint")], [H.text(" Change it below.")])]),
+			H.div([H.class("actions")], [
+				H.span([H.class("hint")], [H.text("It stops for you once, when the budget is spent.")]),
+				H.button([H.class("primary"), D.on_click(D.post(["act", "chasein", n])), D.disabled_when("${D.blank(sig("bench"))} || ${D.blank(sig("goal"))} || (${D.blank(sig("budget"))} && ${D.blank(sig("tokens"))})")], [H.text("Start chasing")]),
+			]),
+		])
 	}
 
 	## The project's quality gate, to change (`Site` saves it as `Gated`).
@@ -170,15 +227,18 @@ Pages := [].{
 	gate_form = |model, p| {
 		sig = D.signal("gate${p.n.to_str()}")
 		current = Legion.gate(model, p.repo) ?? ""
+		save = D.post(["act", "gate", p.n.to_str(), sig.name])
 		H.section([H.class("workorder gate"), D.init(sig, JsonValue.quote(current))], [
 			H.h2([], [H.text("Quality gate")]),
 			H.p([H.class("hint")], [
 				H.text("The repository's own check, such as its CI command. legion runs it on the base commit before a work order's first agent (a failing repository gets no agents), then on each round's work beside the acceptance checks; work does not pass while it fails. It runs sandboxed, with no network. Empty for none."),
 			]),
 			H.div([H.class("gate-row")], [
-				H.input([H.class("mono"), D.bind(sig), H.placeholder("none, such as just test")]),
-				H.button([H.class("primary"), D.on_click(D.post(["act", "gate", p.n.to_str(), sig.name]))], [H.text("Save")]),
+				# Saved on Enter or on leaving the box, as well as by the button.
+				H.input([H.class("mono"), D.bind(sig), H.value(current), D.on("change", save), H.placeholder("none, such as just test")]),
+				H.button([H.class("primary"), D.on_click(save)], [H.text("Save")]),
 			]),
+			H.p([H.class("gate-now")], [gate_now(current)]),
 		])
 	}
 
@@ -196,8 +256,6 @@ Pages := [].{
 	new_project : Legion.Model, Dir, Doing -> Str
 	new_project = |model, dir, doing| {
 		repo = D.signal("newrepo")
-		request = D.signal("newrequest${Legion.next_id(model)}")
-		post = D.post(["act", "new", request.name])
 		pick = |path| D.on_click("${D.ref(repo)} = ${JsonValue.quote(path)}; ${D.post(["act", "browse"])}")
 		entry = |e|
 			H.li([], [
@@ -210,18 +268,25 @@ Pages := [].{
 		picker = H.when(dir.path != "", H.div([H.class("picker")], [
 			H.div([H.class("where")], [
 				H.span([H.class("mono")], [H.text(dir.path)]),
-				H.when(dir.repo, H.span([H.class("kind ok")], [H.text("git repository")])),
+				if dir.repo {
+					H.button([H.class("primary small"), H.type("button"), D.on_click("${D.ref(repo)} = ${JsonValue.quote(dir.path)}; ${D.post(["act", "add"])}")], [H.text("Add this project")])
+				} else {
+					H.span([H.class("hint")], [H.text("not a git repository: open one below")])
+				},
 			]),
 			H.ul([], [up].concat(dir.entries.map(entry))),
 			H.when(dir.entries.is_empty(), H.p([H.class("hint")], [H.text("No folders here.")])),
 		]))
-		form = H.section([H.class("workorder"), D.init_text(repo), D.init_text(request), D.init_text(flow_signal)], [
+		# The box holds the folder the picker is in: a patch of the page
+		# redraws it, and so would empty it otherwise.
+		form = H.section([H.class("workorder"), D.init(repo, JsonValue.quote(dir.path))], [
 			H.h2([], [H.text("New project")]),
-			H.p([H.class("in")], [H.text("A project is a git repository; its first work order starts it. Pick its folder below, or type its path.")]),
-			H.input([H.class("mono"), D.bind(repo), D.on("change", D.post(["act", "browse"])), H.placeholder("Repository path, such as ../some-repo (relative to where legion runs)")]),
+			H.p([H.class("in")], [H.text("A project is a git repository. Pick its folder below, or type its path; then start work orders from its page.")]),
+			H.div([H.class("gate-row")], [
+				H.input([H.class("mono"), D.bind(repo), H.value(dir.path), D.on("change", D.post(["act", "browse"])), H.placeholder("Repository path, such as ../some-repo (relative to where legion runs)")]),
+				H.button([H.class("primary"), D.on_click(D.post(["act", "add"])), D.disabled_when(D.blank(repo))], [H.text("Add project")]),
+			]),
 			picker,
-			flow_picker(model),
-			request_box(request, post, "${D.blank(request)} || ${D.blank(repo)}"),
 		])
 		frame(model, None, "", doing, form)
 	}
@@ -233,7 +298,8 @@ Pages := [].{
 	## A choice of workflow, when there is more than the built-in one.
 	flow_picker : Legion.Model -> H.Html
 	flow_picker = |model| {
-		flows = Legion.workflows(model)
+		# Chases start from their own form, which gives them a benchmark.
+		flows = Legion.workflows(model).keep_if(|d| !d.nodes.any(|n| n.kind == Chase))
 		if flows.len() < 2 {
 			H.none
 		} else {
@@ -314,6 +380,7 @@ Pages := [].{
 			checkpoint(model, it, files),
 			verdict_box("Verifier", files.verdict),
 			verdict_box("Final review", files.review),
+			chase_box(it),
 			checks,
 			gate,
 			baseline,
@@ -476,6 +543,91 @@ Pages := [].{
 			} else {
 				say(False, "The checks fail before the build, as they should.", " Check that the failures are the new tests'.")
 			}
+		}
+	}
+
+	# ---- a chase -------------------------------------------------------------
+
+	## A chase's progress: the number, a chart of every measurement, and
+	## the attempts, newest first.
+	chase_box : Pipeline.Item -> H.Html
+	chase_box = |it|
+		if !Pipeline.chasing(it) {
+			H.none
+		} else {
+			c = it.chase
+			standing =
+				match Chases.summary(it) {
+					Ok(sum) =>
+						H.p([H.class("chase-sum")], [
+							H.b([], [H.text("${sum.best} ${sum.unit}")]),
+							H.span([H.class(if sum.kept > 0 "gain up" else "gain")], [H.text(" ${sum.gain}")]),
+							H.text(" on ${sum.baseline} · ${sum.kept.to_str()} kept of ${sum.attempts.to_str()} attempts · spent ${sum.spent}"),
+						])
+					Err(NoBaseline) => H.p([H.class("hint")], [H.text("Measuring the baseline first: the benchmark on the base commit, before any change.")])
+				}
+			rows = {
+				var $newest_first = []
+				for line in Chases.lines(it).drop_first(1) {
+					$newest_first = [line].concat($newest_first)
+				}
+				$newest_first
+			}
+			H.section([H.class("chase")], [
+				H.h2([], [H.text("Benchmark chase")]),
+				H.p([H.class("mono bench")], [H.text("$ ${c.bench}"), H.when(c.metric != "", H.span([H.class("hint")], [H.text("  following ${c.metric}")]))]),
+				standing,
+				H.raw(chart(it)),
+				H.when(!rows.is_empty(), H.ul([H.class("attempts")], rows.map(|line| {
+					kind = if line.contains(" kept ") "kept" else if line.contains(" no gain ") "no-gain" else "undone"
+					H.li([H.class(kind)], [H.text(line)])
+				}))),
+				H.when(!c.lock.is_empty(), H.p([H.class("hint")], [H.text("Locked: ${Str.join_with(c.lock, ", ")}")])),
+			])
+		}
+
+	## The measurements as an SVG: each attempt's number (kept ones filled),
+	## and the best so far as a step line.
+	chart : Pipeline.Item -> Str
+	chart = |it| {
+		points = it.measures.keep_oks(|m| F64.from_str(m.value).map_ok(|v| { x: m.round.to_f64(), v, kept: m.status == "kept" or m.status == "baseline" }))
+		if points.len() < 2 {
+			""
+		} else {
+			w = 640.0
+			h = 150.0
+			pad = 14.0
+			left = 48.0
+			var $lo = 0.0
+			var $hi = 0.0
+			var $first = True
+			for p in points {
+				if $first or p.v < $lo {
+					$lo = p.v
+				}
+				if $first or p.v > $hi {
+					$hi = p.v
+				}
+				$first = False
+			}
+			span = if $hi - $lo > 0.0 $hi - $lo else 1.0
+			last = it.round.to_f64()
+			xmax = if last > 0.0 last else 1.0
+			px = |x| left + (x / xmax) * (w - left - pad)
+			py = |v| pad + (1.0 - (v - $lo) / span) * (h - 2.0 * pad)
+			num = |f| Bench.fixed(if f < 0.0 0.0 else f, 1)
+			var $best_path = ""
+			var $dots = ""
+			for p in points {
+				if p.kept {
+					$best_path = if $best_path == "" "M${num(px(p.x))},${num(py(p.v))}" else "${$best_path} H${num(px(p.x))} V${num(py(p.v))}"
+				}
+				class = if p.kept "kept" else "tried"
+				$dots = "${$dots}<circle class=\"${class}\" cx=\"${num(px(p.x))}\" cy=\"${num(py(p.v))}\" r=\"4\"><title>#${num(p.x)}: ${Bench.show(p.v)}</title></circle>"
+			}
+			$best_path = "${$best_path} H${num(px(last))}"
+			labels = "<text x=\"2\" y=\"11\">${Bench.show($hi)}</text><text x=\"2\" y=\"${num(h - 3.0)}\">${Bench.show($lo)}</text>"
+			"<svg class=\"chase-chart\" viewBox=\"0 0 ${num(w)} ${num(h)}\" preserveAspectRatio=\"none\" role=\"img\" aria-label=\"benchmark by attempt\">${labels}<path class=\"best\" d=\"${$best_path}\"/>${$dots}</svg>"
 		}
 	}
 
@@ -1046,6 +1198,7 @@ Pages := [].{
 				Build => "building"
 				Verify => "verifying"
 				Judge => "reviewing"
+				Chase => "building"
 				Checkpoint => if Pipeline.reviewing(it) == OnSpec "spec_review" else "result_review"
 				End => if Pipeline.accepted(it) "accepted" else "rejected"
 			}
@@ -1079,6 +1232,7 @@ Pages := [].{
 				Build => "Building."
 				Verify => "Verifying."
 				Judge => "${Workflow.title(Pipeline.here(it))}."
+				Chase => if it.round == 0 "Measuring the baseline." else "Chasing the benchmark: attempt ${it.round.to_str()}."
 				End => if Pipeline.accepted(it) "Accepted and committed." else "Rejected."
 			}
 		}
@@ -1091,6 +1245,7 @@ Pages := [].{
 			Build => "Building"
 			Verify => "Verifying"
 			Judge => "The ${Workflow.title(Pipeline.here(it))}"
+			Chase => "Chasing the benchmark"
 			_ => Workflow.title(Pipeline.here(it))
 		}
 
@@ -1191,7 +1346,7 @@ expect {
 	model = Legion.replay("created\t1\t/r\tAdd <b>x</b>\n").model
 	match Pages.projects(model).first() {
 		Ok(p) => {
-			page = Pages.project(model, p, { id: "", what: "", agent: "" })
+			page = Pages.project(model, p, [], { id: "", what: "", agent: "" })
 			page.contains("Add &lt;b&gt;x&lt;/b&gt;") and page.contains("data-signals:newrequest2__ifmissing") and page.contains("@post('/act/newin/1/newrequest2')")
 		}
 		Err(_) => False
@@ -1278,3 +1433,6 @@ expect {
 	and html.contains("new Date(1797210000000)")
 	and Pages.waiting_label(paused) == "paused"
 }
+
+expect Pages.left_out([]) == "" and Pages.left_out(["Justfile", "benches/"]) == " It starts from the last commit, without your uncommitted changes: Justfile, benches/."
+expect Pages.some(["a", "b", "c", "d", "e", "f", "g", "h"]) == "a, b, c, d, e, f and 2 more"

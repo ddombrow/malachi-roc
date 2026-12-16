@@ -14,6 +14,9 @@ Journal := [].{
 		Defined({ name : Str, dot : Str }),
 		## An item, and the workflow it follows (its latest version).
 		Created({ id : Str, repo : Str, request : Str, workflow : Str }),
+		## A project, by its repository, added before any work order in it
+		## (a work order's repository is a project anyway).
+		Added({ repo : Str }),
 		## A project's quality gate (`Gate`), by its repository: the command
 		## legion runs on each round's work, or "" for none.
 		Gated({ repo : Str, cmd : Str }),
@@ -27,6 +30,10 @@ Journal := [].{
 		Checked({ id : Str, gate : Bool, round : U64, passed : Bool, tampered : Bool }),
 		## A verify or judge step's verdict, by the step's node.
 		Judged({ id : Str, node : Str, round : U64, pass : Bool }),
+		## What an item chases (`Pipeline.Chase`), journaled with it.
+		Chasing({ id : Str, chase : Pipeline.Chase }),
+		## A chase's baseline or attempt, measured.
+		Measured({ id : Str, measure : Pipeline.Measure }),
 		## The step failed on a usage or rate limit: retry it on its own once
 		## the clock passes `until_ms` (`Limits`).
 		Paused({ id : Str, until_ms : U64 }),
@@ -43,6 +50,7 @@ Journal := [].{
 			match entry {
 				Defined(e) => ["workflow", e.name, e.dot]
 				Created(e) => ["created", e.id, e.repo, e.request, e.workflow]
+				Added(e) => ["project", e.repo]
 				Gated(e) => ["gate", e.repo, e.cmd]
 				Based(e) => ["based", e.id, e.base]
 				Noted(e) => ["noted", e.id, e.feedback]
@@ -55,6 +63,11 @@ Journal := [].{
 				# it was the final review's.
 				Judged(e) => ["judged", e.id, bool(e.node != "verify"), e.round.to_str(), bool(e.pass), e.node]
 				Paused(e) => ["paused", e.id, e.until_ms.to_str()]
+				Chasing(e) => {
+					c = e.chase
+					["chase", e.id, c.bench, c.metric, c.budget_micros.to_str(), c.tokens.to_str(), c.runs.to_str(), c.min_gain_bp.to_str(), Str.join_with(c.lock, "\n")]
+				}
+				Measured(e) => ["measured", e.id, e.measure.round.to_str(), e.measure.value, e.measure.status, e.measure.note]
 				At(e) => ["at", e.id, e.version.to_str()]
 			}
 		Str.join_with(fields.map(escape), "\t")
@@ -69,6 +82,7 @@ Journal := [].{
 			# Items from before workflows follow the built-in `build`.
 			["created", id, repo, request] => Ok(Created({ id, repo, request, workflow: "build" }))
 			["created", id, repo, request, workflow] => Ok(Created({ id, repo, request, workflow }))
+			["project", repo] => Ok(Added({ repo: repo }))
 			["gate", repo, cmd] => Ok(Gated({ repo, cmd }))
 			["based", id, base] => Ok(Based({ id, base }))
 			["noted", id, feedback] => Ok(Noted({ id, feedback }))
@@ -90,6 +104,9 @@ Journal := [].{
 				Ok(Judged({ id, node: if flag(final)? "review" else "verify", round: num(round)?, pass: flag(pass)? }))
 			["judged", id, _, round, pass, node] => Ok(Judged({ id, node, round: num(round)?, pass: flag(pass)? }))
 			["paused", id, until] => Ok(Paused({ id, until_ms: num(until)? }))
+			["chase", id, bench, metric, budget, tokens, runs, gain, lock] =>
+				Ok(Chasing({ id, chase: { bench, metric, budget_micros: num(budget)?, tokens: num(tokens)?, runs: num(runs)?, min_gain_bp: num(gain)?, lock: Str.split_on(lock, "\n").keep_if(|l| l != "") } }))
+			["measured", id, round, value, status, note] => Ok(Measured({ id, measure: { round: num(round)?, value, status, note } }))
 			["at", id, version] => Ok(At({ id, version: num(version)? }))
 			_ => bad
 		}
@@ -160,8 +177,11 @@ expect {
 	entries = [
 		At({ id: "1", version: 7 }),
 		Paused({ id: "1", until_ms: 1797200000000 }),
+		Chasing({ id: "1", chase: { bench: "go test -bench=. -run=^$ ./...", metric: "BenchmarkParse ns/op", budget_micros: 5_000_000, tokens: 0, runs: 3, min_gain_bp: 200, lock: [":(glob)**/*_test.go", "bench"] } }),
+		Measured({ id: "1", measure: { round: 2, value: "2400.5", status: "kept", note: "Reuse the\tbuffer" } }),
 		Defined({ name: "quick", dot: "digraph quick {\n  a [kind=build];\n}" }),
 		Created({ id: "1", repo: "/src/x", request: "Fix\tthe \\t bug\nin two lines\\", workflow: "build" }),
+		Added({ repo: "/src/x" }),
 		Gated({ repo: "/src/x", cmd: "go vet ./... && go test ./..." }),
 		Gated({ repo: "/src/x", cmd: "" }),
 		Based({ id: "1", base: "abc123" }),

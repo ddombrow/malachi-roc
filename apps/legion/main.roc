@@ -7,8 +7,11 @@ import pf.Stderr
 import pf.Stdout
 import pf.Viewer
 import Gate
+import Bench
+import Chases
 import Journal
 import Legion
+import Pages
 import Pipeline
 import Limits
 import Profiles
@@ -30,7 +33,11 @@ usage =
 	\\  run [--model=PROVIDER/MODEL] [--once] [--viewer=ADDR]
 	\\                                     run items' steps; --once: until every item waits, then exit
 	\\  show [ID]                          items, or one item's history
+	\\  add REPO                           add the git repository REPO as a project, with no work order yet
 	\\  new [--workflow=W] REPO REQUEST    start an item for the git repository REPO (workflow build)
+	\\  chase [--budget=DOLLARS] [--tokens=N] [--metric=SEL] [--runs=3] [--min-gain=2] [--lock=PATHSPEC]... REPO BENCH GOAL
+	\\                                     chase a benchmark: attempts until the budget is spent; BENCH is the command
+	\\                                     (go test -bench, cargo bench, hyperfine), SEL picks its number ("BenchmarkX ns/op")
 	\\  gate REPO [CMD|none]               show or set the repository's quality gate, run on each round's work
 	\\  workflow NAME FILE.dot             define a workflow, or its next version, from DOT
 	\\  decide ID approve|revise|reject|review [REASON]
@@ -90,6 +97,57 @@ main! = |args| {
 					}
 				}
 			}
+			["chase", .. as given] => {
+				flags = given.keep_if(|a| a.starts_with("--"))
+				(repo, bench, words) =
+					match given.keep_if(|a| !a.starts_with("--")) {
+						[r, b, .. as w] if w.len() > 0 => (r, b, w)
+						_ => {
+							Stderr.line!(usage)?
+							return Err(Exit(2))
+						}
+					}
+				chase =
+					match chase_of(flags, bench) {
+						Ok(c) => c
+						Err(why) => {
+							Stderr.line!(why)?
+							return Err(Exit(2))
+						}
+					}
+				top =
+					match Cmd.exec!({ ..Cmd.new("git", ["rev-parse", "--show-toplevel"]), cwd: repo }) {
+						Ok(out) => out.trim()
+						Err(_) => {
+							Stderr.line!("${repo} is not a git repository")?
+							return Err(Exit(2))
+						}
+					}
+				found = Gate.detect!(top)
+				if Legion.gate(model, top).is_err() Stdout.line!(gate_line(top, found))? else {}
+				|m| {
+					id = Legion.next_id(m)
+					created = [Created({ id, repo: top, request: Str.join_with(words, " "), workflow: "chase" }), Chasing({ id, chase })]
+					if Legion.gate(m, top).is_err() created.append(Gated({ repo: top, cmd: found.cmd })) else created
+				}
+			}
+			["add", repo] => {
+				top =
+					match Cmd.exec!({ ..Cmd.new("git", ["rev-parse", "--show-toplevel"]), cwd: repo }) {
+						Ok(out) => out.trim()
+						Err(_) => {
+							Stderr.line!("${repo} is not a git repository")?
+							return Err(Exit(2))
+						}
+					}
+				if model.repos.contains(top) {
+					Stdout.line!("${top} is already a project")?
+					return Ok({})
+				}
+				found = Gate.detect!(top)
+				if Legion.gate(model, top).is_err() Stdout.line!(gate_line(top, found))? else {}
+				|m| if Legion.gate(m, top).is_err() [Added({ repo: top }), Gated({ repo: top, cmd: found.cmd })] else [Added({ repo: top })]
+			}
 			["gate", repo, .. as words] => {
 				top =
 					match Cmd.exec!({ ..Cmd.new("git", ["rev-parse", "--show-toplevel"]), cwd: repo }) {
@@ -137,11 +195,24 @@ main! = |args| {
 					}
 				}
 		}
+	# Work starts from the last commit: say what it leaves out.
+	match rest {
+		["new", .. as given] | ["chase", .. as given] =>
+			match given.keep_if(|a| !a.starts_with("--")).first() {
+				Ok(repo) => {
+					dirty = Site.uncommitted!(repo)
+					if !dirty.is_empty() Stderr.line!("warning:${Pages.left_out(dirty)}")? else {}
+				}
+				Err(_) => {}
+			}
+		_ => {}
+	}
 	match Site.record_with!(home, batch) {
 		Ok(after) =>
 			# A new item's id was chosen at the write; it is the last item.
 			match (batch(model), after.items.last()) {
 				([Created(_), ..], Ok(it)) => show!(after, it.id)
+				([Added(a), ..], _) => Stdout.line!("${a.repo}: added")
 				([Gated(g)], _) => Stdout.line!(if g.cmd == "" "${g.repo}: no quality gate" else "${g.repo}: quality gate `${g.cmd}`")
 				([entry, ..], _) => show!(after, id_of(entry))
 				_ => Ok({})
@@ -207,10 +278,11 @@ drive! = |home, flags| {
 			}
 			Err(_) => False
 		}
+	trees = Work.trees_for!(home)
 	var $going = True
 	while $going {
 		model = load!(home)?
-		ctx = { home, model: model_name, gate: "", roles: "${home}/roles", agent_timeout_s: 1800, checks_timeout_s: 900, serving, doing: idle, profiles: [], node: Pipeline.here(Pipeline.new("", "", Workflow.build)) }
+		ctx = { home, trees, model: model_name, gate: "", roles: "${home}/roles", agent_timeout_s: 1800, checks_timeout_s: 900, serving, doing: idle, profiles: [], node: Pipeline.here(Pipeline.new("", "", Workflow.build)) }
 		match model.commits.first() {
 			Ok(c) => {
 				it = Legion.find(model, c.id)?
@@ -284,6 +356,21 @@ drive! = |home, flags| {
 	show!(load!(home)?, "")
 }
 
+## A chase's settings from `legion chase`'s flags (`Chases.settings`).
+chase_of : List(Str), Str -> Try(Pipeline.Chase, Str)
+chase_of = |flags, bench| {
+	value = |name| flags.find_first(|f| f.starts_with("--${name}=")).map_ok(|f| f.drop_prefix("--${name}=")) ?? ""
+	Chases.settings({
+		bench,
+		metric: value("metric"),
+		budget: value("budget"),
+		tokens: value("tokens"),
+		runs: value("runs"),
+		min_gain: value("min-gain"),
+		lock: flags.keep_if(|f| f.starts_with("--lock=")).map(|f| f.drop_prefix("--lock=")),
+	})
+}
+
 ## The repository's quality gate; one never set (a project from before
 ## gates) is detected and journaled now.
 gate_of! : Str, Legion.Model, Str => Try(Str, _)
@@ -336,6 +423,9 @@ id_of = |entry|
 	match entry {
 		Defined(_) => ""
 		Gated(_) => ""
+		Added(_) => ""
+		Chasing(e) => e.id
+		Measured(e) => e.id
 		Created(e) => e.id
 		Based(e) => e.id
 		Noted(e) => e.id
@@ -368,6 +458,16 @@ show! = |model, id|
 				for t in it.transitions {
 					note = if t.note == "" "" else "  (${t.note})"
 					Stdout.line!("  ${t.from} --${t.trigger}--> ${t.to}, round ${t.round.to_str()}${note}")?
+				}
+				if Pipeline.chasing(it) {
+					Stdout.line!("  chase: `${it.chase.bench}`${if it.chase.metric == "" "" else ", ${it.chase.metric}"}")?
+					match Chases.summary(it) {
+						Ok(c) => Stdout.line!("  best ${c.best} ${c.unit} (${c.gain} on ${c.baseline}), ${c.kept.to_str()} kept of ${c.attempts.to_str()} attempts; spent ${c.spent}")?
+						Err(NoBaseline) => {}
+					}
+					for line in Chases.lines(it) {
+						Stdout.line!("    ${line}")?
+					}
 				}
 				problems = Pipeline.readiness(it)
 				if Pipeline.waiting(it) and Pipeline.reviewing(it) == OnResult and !problems.is_empty() {

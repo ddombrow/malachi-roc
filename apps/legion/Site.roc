@@ -5,6 +5,7 @@ import pf.JsonValue
 import pf.Stderr
 import pf.Viewer
 import Gate
+import Chases
 import Journal
 import Legion
 import Pages
@@ -155,8 +156,29 @@ Site := [].{
 	act! : Str, Str, JsonValue => Try({ message : Str, go : Str }, Str)
 	act! = |home, action, signals|
 		match Str.split_on(action, "/") {
+			["add"] => add!(home, signals.text_of("newrepo").trim())
 			["browse"] => browse!(home, signals.text_of("newrepo").trim()).map_ok(|_| { message: "", go: "" })
-			["new", signal] => start!(home, signals.text_of("newrepo").trim(), signals.text_of(signal).trim(), flow_of(signals))
+			["chasein", n] => {
+				text = |name| signals.text_of("chase${name}${n}")
+				given = {
+					bench: text("bench"),
+					metric: text("metric"),
+					budget: text("budget"),
+					tokens: text("tokens"),
+					runs: "",
+					min_gain: text("gain"),
+					lock: Str.split_on(text("lock"), " ").keep_if(|l| l != ""),
+				}
+				match (Chases.settings(given), load!(home)) {
+					(Err(why), _) => Err(why)
+					(_, Err(SiteFailed(msg))) => Err(msg)
+					(Ok(chase), Ok(model)) =>
+						match Pages.projects(model).find_first(|p| p.n.to_str() == n) {
+							Ok(p) => start_chase!(home, p.repo, text("goal").trim(), "chase", chase)
+							Err(_) => Err("no project ${n}")
+						}
+				}
+			}
 			["newin", n, signal] =>
 				match load!(home) {
 					Ok(model) =>
@@ -316,7 +338,11 @@ Site := [].{
 	}
 
 	start! : Str, Str, Str, Str => Try({ message : Str, go : Str }, Str)
-	start! = |home, repo, request, workflow|
+	start! = |home, repo, request, workflow| start_chase!(home, repo, request, workflow, Pipeline.no_chase)
+
+	## A new item, chasing a benchmark if `chase` names one.
+	start_chase! : Str, Str, Str, Str, Pipeline.Chase => Try({ message : Str, go : Str }, Str)
+	start_chase! = |home, repo, request, workflow, chase|
 		if repo == "" or request == "" {
 			Err("A new item needs a repository and a request.")
 		} else {
@@ -325,13 +351,14 @@ Site := [].{
 					top = out.trim()
 					found = Gate.detect!(top)
 					batch = |model| {
-						created = Created({ id: Legion.next_id(model), repo: top, request, workflow })
-						if Legion.gate(model, top).is_err() [created, Gated({ repo: top, cmd: found.cmd })] else [created]
+						id = Legion.next_id(model)
+						created = [Created({ id, repo: top, request, workflow })].concat(if chase.bench == "" [] else [Chasing({ id, chase })])
+						if Legion.gate(model, top).is_err() created.append(Gated({ repo: top, cmd: found.cmd })) else created
 					}
 					match record_with!(home, batch) {
 						Ok(after) =>
 							match after.items.last() {
-								Ok(it) => Ok({ message: "#${it.id} started.", go: "/items/${it.id}" })
+								Ok(it) => Ok({ message: "#${it.id} started.${Pages.left_out(uncommitted!(top))}", go: "/items/${it.id}" })
 								Err(_) => Ok({ message: "Started.", go: "" })
 							}
 						Err(Refused(why)) => Err(why)
@@ -340,6 +367,48 @@ Site := [].{
 				}
 				Err(_) => Err("${repo} is not a git repository (paths are from where legion runs).")
 			}
+		}
+
+	## Add the git repository at `path` (relative to where legion runs) as a
+	## project, with the quality gate detected for it, and go to its page.
+	add! : Str, Str => Try({ message : Str, go : Str }, Str)
+	add! = |home, path|
+		if path == "" {
+			Err("Pick or type the repository's folder first.")
+		} else {
+			match Cmd.exec!({ ..Cmd.new("git", ["rev-parse", "--show-toplevel"]), cwd: path }) {
+				Err(_) => Err("${path} is not in a git repository (paths are from where legion runs).")
+				Ok(out) => {
+					top = out.trim()
+					found = Gate.detect!(top)
+					batch = |model|
+						if model.repos.contains(top) {
+							[]
+						} else if Legion.gate(model, top).is_err() {
+							[Added({ repo: top }), Gated({ repo: top, cmd: found.cmd })]
+						} else {
+							[Added({ repo: top })]
+						}
+					match record_with!(home, batch) {
+						Ok(after) =>
+							match Pages.projects(after).find_first(|p| p.repo == top) {
+								Ok(p) => Ok({ message: "${p.name} added.", go: "/projects/${p.n.to_str()}" })
+								Err(_) => Err("${top} was not added")
+							}
+						Err(Refused(why)) => Err(why)
+						Err(SiteFailed(msg)) => Err(msg)
+					}
+				}
+			}
+		}
+
+	## The repository's uncommitted changes (changed, staged or new files),
+	## which work started now leaves out: it starts from the last commit.
+	uncommitted! : Str => List(Str)
+	uncommitted! = |repo|
+		match Cmd.exec!({ ..Cmd.new("git", ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "status", "--porcelain", "--untracked-files=normal"]), cwd: repo }) {
+			Ok(out) => Str.split_on(out, "\n").keep_if(|l| l.count_utf8_bytes() > 3).map(|l| Str.from_utf8(l.to_utf8().drop_first(3)) ?? l)
+			Err(_) => []
 		}
 
 	## Open the new-project picker at `path` (relative to where legion
@@ -402,7 +471,7 @@ Site := [].{
 		Viewer.publish!("/", title, Pages.overview(model, doing))
 		Viewer.publish!("/new", "New project · ${title}", Pages.new_project(model, dir!(home), doing))
 		for p in Pages.projects(model) {
-			Viewer.publish!("/projects/${p.n.to_str()}", "${p.name} · ${title}", Pages.project(model, p, doing))
+			Viewer.publish!("/projects/${p.n.to_str()}", "${p.name} · ${title}", Pages.project(model, p, uncommitted!(p.repo), doing))
 		}
 		for it in model.items {
 			files = files!(home, it)

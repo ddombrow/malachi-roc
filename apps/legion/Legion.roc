@@ -18,10 +18,16 @@ Legion := [].{
 		commits : List({ id : Str, override : Bool, reason : Str }),
 		## Each project's quality gate, by repository (`Gate`; "" for none).
 		gates : List({ repo : Str, cmd : Str }),
+		## The projects' repositories, in the order they first appeared (added,
+		## or a work order's): the journal only grows, so their numbers hold.
+		repos : List(Str),
 	}
 
 	empty : Model
-	empty = { workflows: [], items: [], commits: [], gates: [] }
+	empty = { workflows: [], items: [], commits: [], gates: [], repos: [] }
+
+	with_repo : Model, Str -> Model
+	with_repo = |model, repo| if model.repos.contains(repo) model else { ..model, repos: model.repos.append(repo) }
 
 	## The repository's quality gate, if one was ever set (even to none).
 	gate : Model, Str -> Try(Str, [NotSet])
@@ -84,7 +90,7 @@ Legion := [].{
 					Err(Refused("there is already an item ${e.id}"))
 				} else {
 					match workflow(model, e.workflow) {
-						Ok(flow) => Ok({ ..model, items: model.items.append({ ..Pipeline.new(e.id, e.request, flow), repo: e.repo }) })
+						Ok(flow) => Ok(with_repo({ ..model, items: model.items.append({ ..Pipeline.new(e.id, e.request, flow), repo: e.repo }) }, e.repo))
 						Err(_) => Err(Refused("there is no workflow ${e.workflow}"))
 					}
 				}
@@ -111,6 +117,7 @@ Legion := [].{
 					}
 					Err(_) => Err(Refused("item ${e.id} has no commit waiting"))
 				}
+			Added(e) => Ok(with_repo(model, e.repo))
 			Gated(e) => Ok({ ..model, gates: model.gates.keep_if(|g| g.repo != e.repo).append({ repo: e.repo, cmd: e.cmd.trim() }) })
 			Based(e) => change(model, e.id, |it| Ok({ ..it, base: e.base }))
 			Noted(e) => change(model, e.id, |it| Ok({ ..it, feedback: e.feedback }))
@@ -118,6 +125,8 @@ Legion := [].{
 			Checked(e) => change(model, e.id, |it| Ok({ ..it, checks: it.checks.append({ gate: e.gate, round: e.round, passed: e.passed, tampered: e.tampered }) }))
 			Judged(e) => change(model, e.id, |it| Ok({ ..it, verdicts: it.verdicts.append({ node: e.node, round: e.round, pass: e.pass }) }))
 			Paused(e) => change(model, e.id, |it| Pipeline.pause(it, e.until_ms))
+			Chasing(e) => change(model, e.id, |it| Ok({ ..it, chase: e.chase }))
+			Measured(e) => change(model, e.id, |it| Ok({ ..it, measures: it.measures.append(e.measure) }))
 		}
 
 	## Fold a journal. Lines that do not parse or apply are reported, not
@@ -256,7 +265,7 @@ expect {
 		match model {
 			Ok(m) =>
 				match m.items {
-					[it] => it.state == "build" and it.flow.version == 1 and Legion.workflows(m).map(|d| d.name) == ["build", "quick"]
+					[it] => it.state == "build" and it.flow.version == 1 and Legion.workflows(m).map(|d| d.name) == ["build", "chase", "quick"]
 					_ => False
 				}
 			Err(_) => False

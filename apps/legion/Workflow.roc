@@ -30,7 +30,7 @@
 ## ignored; anything outside the subset is refused with its line.
 Workflow := [].{
 
-	Kind : [Specify, WriteChecks, Build, Verify, Judge, Checkpoint, End]
+	Kind : [Specify, WriteChecks, Build, Verify, Judge, Chase, Checkpoint, End]
 
 	Attr : { key : Str, value : Str }
 
@@ -58,7 +58,7 @@ Workflow := [].{
 	# ---- step kinds ---------------------------------------------------------
 
 	kinds : List(Kind)
-	kinds = [Specify, WriteChecks, Build, Verify, Judge, Checkpoint, End]
+	kinds = [Specify, WriteChecks, Build, Verify, Judge, Chase, Checkpoint, End]
 
 	kind_name : Kind -> Str
 	kind_name = |k|
@@ -68,6 +68,7 @@ Workflow := [].{
 			Build => "build"
 			Verify => "verify"
 			Judge => "judge"
+			Chase => "chase"
 			Checkpoint => "checkpoint"
 			End => "end"
 		}
@@ -82,6 +83,9 @@ Workflow := [].{
 			Build => ["built"]
 			Verify => ["passed", "failed", "checks_defective"]
 			Judge => ["passed", "failed"]
+			# One attempt at a benchmark (the first round: its baseline), or the
+			# budget is spent.
+			Chase => ["continue", "done"]
 			Checkpoint => ["approve", "revise", "reject", "review"]
 			End => []
 		}
@@ -670,9 +674,33 @@ Workflow := [].{
 		\\  result_review -> review   [label=review];
 		\\}
 
+	## Chasing a benchmark (`Bench`): a baseline, then attempt after attempt,
+	## each kept only if the gate passes, the benchmark's files are untouched
+	## and the number improves, until the budget is spent; then the human.
+	chase : Def
+	chase = builtin(chase_dot)
+
+	chase_dot : Str
+	chase_dot =
+		\\digraph chase {
+		\\  label="Chase a benchmark: try, measure, keep or undo, until the budget is spent";
+		\\
+		\\  chase         [kind=chase];
+		\\  result_review [kind=checkpoint, review=result, label="result review"];
+		\\  accepted      [kind=end, result=accepted];
+		\\  rejected      [kind=end, result=rejected];
+		\\
+		\\  chase -> chase         [label=continue, new_round=true];
+		\\  chase -> result_review [label=done];
+		\\
+		\\  result_review -> accepted [label=approve];
+		\\  result_review -> chase    [label=revise, new_round=true];
+		\\  result_review -> rejected [label=reject];
+		\\}
+
 	## The built-in workflows, by name.
 	builtins : List(Def)
-	builtins = [build]
+	builtins = [build, chase]
 
 	builtin : Str -> Def
 	builtin = |dot|
@@ -684,6 +712,7 @@ Workflow := [].{
 }
 
 expect Workflow.parse(Workflow.build_dot).is_ok()
+expect Workflow.parse(Workflow.chase_dot).is_ok() and Workflow.check(Workflow.chase).is_ok() and Workflow.chase.name == "chase"
 expect Workflow.build.name == "build" and Workflow.start(Workflow.build) == "spec" and Workflow.build.edges.len() == 21
 
 # Attributes are read, quoted or not.
@@ -710,7 +739,7 @@ expect {
 		Ok(_) => False
 	}
 }
-expect Workflow.parse("digraph w {\n a [kind=nope];\n}") == Err(BadWorkflow("line 2: node a needs a kind: one of specify, write_checks, build, verify, judge, checkpoint, end"))
+expect Workflow.parse("digraph w {\n a [kind=nope];\n}") == Err(BadWorkflow("line 2: node a needs a kind: one of specify, write_checks, build, verify, judge, chase, checkpoint, end"))
 expect Workflow.parse("digraph w {\n a -> b -> c;\n}") == Err(BadWorkflow("line 2: one edge per statement (a -> b, not a -> b -> c)"))
 expect Workflow.parse("digraph w {\n a [kind=\"specify\nx];\n}") == Err(BadWorkflow("line 2: a quoted string is not closed"))
 

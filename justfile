@@ -62,6 +62,8 @@ test:
     roc test apps/legion/Roles.roc
     roc test apps/legion/Limits.roc
     roc test apps/legion/Gate.roc
+    roc test apps/legion/Bench.roc
+    roc test apps/legion/Chases.roc
 
 # legion end to end, with tools/fake-malachi playing the agents: scripted work
 # orders on throwaway repositories (tools/fake-malachi/tests/legion.rs), no model.

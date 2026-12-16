@@ -2,6 +2,7 @@ import pf.Agent
 import pf.Cmd
 import pf.File
 import pf.JsonValue
+import Bench
 import Pages
 import Pipeline
 import Profiles
@@ -17,7 +18,9 @@ import Workflow
 ## An item lives in `<home>/items/<id>/`:
 ##
 ## - `wt/`: its git worktree, on branch `legion/<id>`, where the builder
-##   works. legion's files for agents go in `wt/.legion/` (the spec, the
+##   works: a link to the worktree itself, which is under `ctx.trees`
+##   (`~/.cache/legion/worktrees/<home>/<id>-wt`), outside any repository
+##   (items from before have it here). legion's files for agents go in `wt/.legion/` (the spec, the
 ##   brief, diffs, check output) and the checks' script in `wt/.checks/`;
 ##   neither is ever committed.
 ## - `spec/`: legion's own copies of SPEC.md, brief.md and checks.md.
@@ -36,9 +39,13 @@ Work := [].{
 	## `doing`: the item and step in progress, for them.
 	## What steps run with. `model` is legion's `--model`, for profiles that
 	## name none; `profiles` and `node` (the step's) choose each agent's.
-	## `gate`: the item's project's quality gate ("" for none).
+	## `gate`: the item's project's quality gate ("" for none). `trees`: where
+	## worktrees and scratch checkouts go (`trees_for!`), outside every
+	## repository: tools that look up through parent directories (cargo's
+	## workspaces, go.work) must not find the one legion's home is in.
 	Ctx : {
 		home : Str,
+		trees : Str,
 		model : Str,
 		gate : Str,
 		roles : Str,
@@ -151,8 +158,27 @@ Work := [].{
 
 	# ---- worktrees -------------------------------------------------------
 
+	## Where worktrees go for legion's home `home`: `$LEGION_WORKTREES`, else
+	## `~/.cache/legion/worktrees`, in a directory named after the home (so
+	## two homes' item ids never meet).
+	trees_for! : Str => Str
+	trees_for! = |home| {
+		script = "if [ -n \"$LEGION_WORKTREES\" ]; then echo \"$LEGION_WORKTREES\"; else echo \"$HOME/.cache/legion/worktrees\"; fi"
+		root = (exec!(Cmd.new("bash", ["-c", script])) ?? "").trim()
+		key = home.drop_prefix("/").replace_each("/", "-")
+		if root == "" "" else "${root}/${key}"
+	}
+
+	## Where a tree of the item's really is: under `ctx.trees`, or in its
+	## directory for a context with none.
+	tree_path : Ctx, Pipeline.Item, Str -> Str
+	tree_path = |ctx, it, name|
+		if ctx.trees == "" "${dir(ctx, it)}/${name}" else "${ctx.trees}/${it.id}-${name}"
+
 	## The item's worktree, made on first use from the repository's HEAD;
-	## its base commit goes in the journal.
+	## its base commit goes in the journal. It is made under `ctx.trees`,
+	## and `wt` (where legion's code and older items' worktrees are) links
+	## to it.
 	ensure_worktree! : Ctx, Pipeline.Item => Try({ base : Str, made : Bool }, [WorkFailed(Str)])
 	ensure_worktree! = |ctx, it| {
 		path = wt(ctx, it)
@@ -162,15 +188,25 @@ Work := [].{
 		} else {
 			base = git!(it.repo, ["rev-parse", "HEAD"])?.trim()
 			sh!(["mkdir", "-p", dir(ctx, it), spec_dir(ctx, it), logs_dir(ctx, it)])?
-			_ = git!(it.repo, ["worktree", "add", "-q", "-b", branch(it), path, base])?
+			real = tree_path(ctx, it, "wt")
+			if real != path {
+				# A link left by a worktree that went (a failed preflight).
+				_ = sh!(["rm", "-f", path])
+				drop!(it, real)
+				sh!(["mkdir", "-p", ctx.trees])?
+			}
+			_ = git!(it.repo, ["worktree", "add", "-q", "-b", branch(it), real, base])?
+			if real != path sh!(["ln", "-s", real, path])? else {}
 			Ok({ base, made: True })
 		}
 	}
 
-	## Undo `ensure_worktree!`: the worktree and its branch.
+	## Undo `ensure_worktree!`: the worktree, its link and its branch.
 	unmake_worktree! : Ctx, Pipeline.Item => {}
 	unmake_worktree! = |ctx, it| {
-		drop!(it, wt(ctx, it))
+		real = tree_path(ctx, it, "wt")
+		drop!(it, real)
+		_ = sh!(["rm", "-f", wt(ctx, it)])
 		_ = git!(it.repo, ["branch", "-D", branch(it)])
 		{}
 	}
@@ -189,7 +225,8 @@ Work := [].{
 	## the code are thrown away.
 	scratch! : Ctx, Pipeline.Item, Str => Try(Str, [WorkFailed(Str)])
 	scratch! = |ctx, it, name| {
-		path = "${dir(ctx, it)}/${name}"
+		path = tree_path(ctx, it, name)
+		sh!(["mkdir", "-p", if ctx.trees == "" dir(ctx, it) else ctx.trees])?
 		drop!(it, path)
 		_ = git!(it.repo, ["worktree", "add", "-q", "--detach", path, it.base])?
 		Ok(path)
@@ -363,6 +400,88 @@ Work := [].{
 		Ok({ passed: out.code == 0, output: "$ ${ctx.gate}\n${out.stdout}${out.stderr}\n[exit ${out.code.to_str()}]\n" })
 	}
 
+	# ---- chasing a benchmark ---------------------------------------------
+
+	## Run the chase's benchmark in `tree` (sandboxed like the checks) as
+	## many times as it says, and take the median of the number it follows.
+	## The output of every run is returned, for the logs.
+	run_bench! : Ctx, Str, Pipeline.Chase => Try({ output : Str, value : Try({ value : F64, unit : Str }, [NoResult(Str)]) }, [WorkFailed(Str)])
+	run_bench! = |ctx, tree, chase| {
+		sel = Bench.selector(chase.metric)
+		var $output = ""
+		var $values = []
+		var $unit = ""
+		var $failure = ""
+		var $n = 0
+		while $n < (if chase.runs == 0 1 else chase.runs) and $failure == "" {
+			$n = $n + 1
+			out = run!({ ..Cmd.new("bash", ["-c", chase.bench]), cwd: tree, sandbox: True, timeout_s: ctx.checks_timeout_s })?
+			$output = "${$output}$ ${chase.bench}   (run ${$n.to_str()})\n${out.stdout}${out.stderr}\n[exit ${out.code.to_str()}]\n\n"
+			if out.code != 0 {
+				$failure = "the benchmark failed (exit ${out.code.to_str()})"
+			} else {
+				match Bench.pick(Bench.parse("${out.stdout}\n${out.stderr}"), sel) {
+					Ok(p) => {
+						$values = $values.append(p.value)
+						$unit = p.unit
+					}
+					Err(NoResult(why)) => { $failure = why }
+				}
+			}
+		}
+		value =
+			if $failure != "" {
+				Err(NoResult($failure))
+			} else {
+				match Bench.median($values) {
+					Ok(v) => Ok({ value: v, unit: $unit })
+					Err(Empty) => Err(NoResult("the benchmark gave no number"))
+				}
+			}
+		Ok({ output: $output, value })
+	}
+
+	## The locked paths (git pathspecs) the worktree has changed since its
+	## last commit: changed, deleted or new.
+	locked_changes! : Ctx, Pipeline.Item, List(Str) => Try(List(Str), [WorkFailed(Str)])
+	locked_changes! = |ctx, it, lock|
+		if lock.is_empty() {
+			Ok([])
+		} else {
+			git_link_ok!(ctx, it)?
+			out = git!(wt(ctx, it), ["status", "--porcelain", "--untracked-files=all", "--"].concat(lock))?
+			Ok(Str.split_on(out, "\n").keep_if(|l| l.count_utf8_bytes() > 3).map(|l| Str.from_utf8(l.to_utf8().drop_first(3)) ?? l))
+		}
+
+	## Whether the worktree has changes since its last commit (legion's own
+	## files aside).
+	changed! : Ctx, Pipeline.Item => Try(Bool, [WorkFailed(Str)])
+	changed! = |ctx, it| {
+		git_link_ok!(ctx, it)?
+		out = git!(wt(ctx, it), ["status", "--porcelain", "--untracked-files=all", "--", ".", ":(exclude).checks", ":(exclude).legion"])?
+		Ok(out.trim() != "")
+	}
+
+	## Undo everything since the worktree's last commit (ignored files, such
+	## as build caches, stay).
+	undo! : Ctx, Pipeline.Item => Try({}, [WorkFailed(Str)])
+	undo! = |ctx, it| {
+		git_link_ok!(ctx, it)?
+		_ = git!(wt(ctx, it), ["reset", "-q", "--hard", "HEAD"])?
+		_ = git!(wt(ctx, it), ["clean", "-fdq", "--", ".", ":(exclude).legion"])?
+		Ok({})
+	}
+
+	## Drop the worktree's last commit (an attempt not kept) and everything
+	## since.
+	drop_commit! : Ctx, Pipeline.Item => Try({}, [WorkFailed(Str)])
+	drop_commit! = |ctx, it| {
+		git_link_ok!(ctx, it)?
+		_ = git!(wt(ctx, it), ["reset", "-q", "--hard", "HEAD~1"])?
+		_ = git!(wt(ctx, it), ["clean", "-fdq", "--", ".", ":(exclude).legion"])?
+		Ok({})
+	}
+
 	# ---- agents ----------------------------------------------------------
 
 	## What each role's agent may do; legion's registry. Every agent gets
@@ -386,6 +505,8 @@ Work := [].{
 			"verifier" => { tools: ["read", "grep", "glob", "bash"], thinking: "medium", plan_mode: True }
 			# Read-only, and handed the request, spec and diff in its prompt.
 			"reviewer" => { tools: ["read", "grep", "glob"], thinking: "medium", plan_mode: False }
+			# Works like the builder: it edits, and runs the benchmark to try ideas.
+			"chaser" => { tools: ["read", "grep", "glob", "bash", "edit", "write", "jobs"], thinking: "medium", plan_mode: False }
 			_ => { tools: [], thinking: "", plan_mode: False }
 		}
 
