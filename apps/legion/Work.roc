@@ -523,6 +523,20 @@ Work := [].{
 		Ok({})
 	}
 
+	## How many commits the worktree has on the base.
+	ahead! : Ctx, Pipeline.Item => Try(U64, [WorkFailed(Str)])
+	ahead! = |ctx, it| {
+		git_link_ok!(ctx, it)?
+		Ok(U64.from_str(git!(wt(ctx, it), ["rev-list", "--count", "${it.base}..HEAD"])?.trim()) ?? 0)
+	}
+
+	## What the worktree's last commit changed.
+	last_diff! : Ctx, Pipeline.Item => Try(Str, [WorkFailed(Str)])
+	last_diff! = |ctx, it| {
+		git_link_ok!(ctx, it)?
+		git!(wt(ctx, it), ["diff", "HEAD~1", "HEAD"])
+	}
+
 	## Drop any commit beyond the `kept` ones on the base: an attempt that
 	## legion committed but never finished measuring (it stopped midway).
 	## Whether it dropped any.
@@ -567,6 +581,11 @@ Work := [].{
 			"reviewer" => { tools: ["read", "grep", "glob"], thinking: "medium", plan_mode: False }
 			# Works like the builder: it edits, and runs the benchmark to try ideas.
 			"chaser" => { tools: ["read", "grep", "glob", "bash", "edit", "write", "jobs"], thinking: "medium", plan_mode: False }
+			# A goal's agents. The checklist writer and the judge must not change
+			# the work, as the verifier; the worker is a builder.
+			"drafter" => { tools: ["read", "grep", "glob", "bash"], thinking: "medium", plan_mode: True }
+			"worker" => { tools: ["read", "grep", "glob", "bash", "edit", "write", "jobs"], thinking: "medium", plan_mode: False }
+			"judge" => { tools: ["read", "grep", "glob", "bash"], thinking: "medium", plan_mode: True }
 			_ => { tools: [], thinking: "", plan_mode: False }
 		}
 
@@ -665,22 +684,32 @@ Work := [].{
 	## `spec`; the answer, or why there is none, comes with its reply.
 	ask_for! : Ctx, Str, Str, Str, Agent.AnswerSpec => Try({ reply : Str, answer : Try(JsonValue, [NoAnswer(Str)]), spent : Pipeline.Spent }, [WorkFailed(Str)])
 	ask_for! = |ctx, role, cwd, task, spec| {
+		got = try_ask_for!(ctx, role, cwd, task, spec)?
+		match got.reply {
+			Ok(reply) => Ok({ reply, answer: got.answer, spent: got.spent })
+			Err(why) => Err(WorkFailed("the ${role}: ${why}"))
+		}
+	}
+
+	## `ask_for!`, with what the run spent even when it failed or was
+	## stopped, as `try_ask!`.
+	try_ask_for! : Ctx, Str, Str, Str, Agent.AnswerSpec => Try({ reply : Try(Str, Str), answer : Try(JsonValue, [NoAnswer(Str)]), spent : Pipeline.Spent }, [WorkFailed(Str)])
+	try_ask_for! = |ctx, role, cwd, task, spec| {
 		{ agent, model } = start!(ctx, role, cwd)?
-		got =
+		reply =
 			match agent.prompt_for!(task, spec) {
 				Ok({}) =>
 					match wait!(ctx, role, agent, model) {
-						Ok(reply) => Ok({ reply, answer: agent.answer!(), spent: spent!(agent) })
-						Err(e) => Err(e)
+						Ok(text) => Ok(text)
+						Err(PromptFailed(msg)) => Err(msg)
+						Err(RunFailed(msg)) => Err(msg)
 					}
-				Err(PromptFailed(msg)) => Err(PromptFailed(msg))
+				Err(PromptFailed(msg)) => Err(msg)
 			}
+		answer = if reply.is_ok() agent.answer!() else Err(NoAnswer("its run failed"))
+		spent = spent!(agent)
 		agent.close!()
-		match got {
-			Ok(r) => Ok(r)
-			Err(PromptFailed(msg)) => Err(WorkFailed("the ${role}: ${msg}"))
-			Err(RunFailed(msg)) => Err(WorkFailed("the ${role}: ${msg}"))
-		}
+		Ok({ reply, answer, spent })
 	}
 
 	## Wait for the agent's run, keeping legion's pages live meanwhile when

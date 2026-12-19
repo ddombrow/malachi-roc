@@ -1,4 +1,5 @@
 import pf.JsonValue
+import Pipeline
 
 ## What legion asks agents for, and reads out of what agents and git leave
 ## behind. Pure, so it is tested here rather than discovered in a run.
@@ -137,6 +138,99 @@ Answers := [].{
 				"### What the checks test\n\n${Str.join_with(tests, "\n")}${section("Not tested", untested)}${section("Questions", questions)}\n"
 			}
 		}
+
+	# ---- a goal's checklist and judge --------------------------------------
+
+	## What the checklist writer answers in.
+	checklist_answer : { schema : Str, description : Str }
+	checklist_answer = {
+		description: "The goal's checklist. Call it once, last.",
+		schema: Str.join_with(
+			[
+				"{\"type\": \"object\", \"additionalProperties\": false, \"required\": [\"items\"], \"properties\": {",
+				"\"items\": {\"type\": \"array\", \"minItems\": 1, \"items\": {\"type\": \"string\", \"description\": \"One condition, on one line, that a stranger could check in the repository.\"}},",
+				"\"questions\": {\"type\": \"array\", \"items\": {\"type\": \"string\", \"description\": \"Something you had to assume about the goal, for the human to confirm or correct.\"}}",
+				"}}",
+			],
+			"\n",
+		),
+	}
+
+	## The checklist writer's items and assumptions; no items without an
+	## answer.
+	checklist : Try(JsonValue, [NoAnswer(Str)]) -> { items : List(Str), questions : List(Str) }
+	checklist = |answer|
+		match answer {
+			Ok(v) => { items: texts(v.field("items")), questions: texts(v.field("questions")) }
+			Err(_) => { items: [], questions: [] }
+		}
+
+	texts : JsonValue -> List(Str)
+	texts = |list| list.items().map(|q| (q.text() ?? "").trim()).keep_if(|q| q != "")
+
+	## What a goal's judge answers in: a finding per item, by number.
+	judge_answer : { schema : Str, description : Str }
+	judge_answer = {
+		description: "Your finding on every checklist item. Call it once, last.",
+		schema: Str.join_with(
+			[
+				"{\"type\": \"object\", \"additionalProperties\": false, \"required\": [\"items\", \"summary\"], \"properties\": {",
+				"\"items\": {\"type\": \"array\", \"items\": {\"type\": \"object\", \"additionalProperties\": false, \"required\": [\"number\", \"status\", \"evidence\"], \"properties\": {",
+				"\"number\": {\"type\": \"integer\", \"description\": \"The item's number in the checklist.\"},",
+				"\"status\": {\"type\": \"string\", \"enum\": [\"met\", \"not_met\", \"broken\"], \"description\": \"broken: it was met before the latest attempt, and that attempt's own change is what broke it.\"},",
+				"\"evidence\": {\"type\": \"string\", \"description\": \"met: the file and line, or the command and its output, that shows it. Otherwise: what exactly is missing, and where.\"}}}},",
+				"\"summary\": {\"type\": \"string\", \"description\": \"One or two sentences.\"},",
+				"\"notes\": {\"type\": \"array\", \"items\": {\"type\": \"string\", \"description\": \"A problem outside the checklist that the human should know of. It does not count against the work.\"}}",
+				"}}",
+			],
+			"\n",
+		),
+	}
+
+	## A judge's findings on `items`, in their order. An item counts as met
+	## only if the judge says so and gives evidence; one it left out, or
+	## answered twice in two ways, is not.
+	Findings : { marks : List(Pipeline.Mark), broken : List(Str), summary : Str, notes : List(Str) }
+
+	judged : JsonValue, List(Str) -> Findings
+	judged = |v, items| {
+		given = v.field("items").items().map(|f| { number: number(f.field("number")), status: f.text_of("status"), evidence: f.text_of("evidence").trim() })
+		of = |i| given.keep_if(|f| f.number == i + 1)
+		marks = items.map_with_index(|item, i| {
+			on = of(i)
+			against = on.find_first(|f| f.status != "met")
+			match (against, on.first()) {
+				(Ok(f), _) => { item, met: False, why: if f.evidence == "" "the judge did not say why" else f.evidence }
+				(_, Ok(f)) if f.evidence != "" => { item, met: True, why: f.evidence }
+				(_, Ok(_)) => { item, met: False, why: "called met without evidence" }
+				_ => { item, met: False, why: "the judge gave no finding on it" }
+			}
+		})
+		indexed = items.map_with_index(|item, i| (item, i))
+		broken = indexed.keep_if(|(_, i)| of(i).any(|f| f.status == "broken")).map(|(item, _)| item)
+		{ marks, broken, summary: v.text_of("summary"), notes: texts(v.field("notes")) }
+	}
+
+	## A JSON whole number, also when a model wrote it as text; 0 if neither.
+	number : JsonValue -> U64
+	number = |j|
+		match j {
+			Num(t) => U64.from_str(t) ?? 0
+			String(t) => U64.from_str(t.trim()) ?? 0
+			_ => 0
+		}
+
+	## Two judges on the same work: an item is met only if both say so, and
+	## the one who does not says why.
+	agreed : Findings, Findings -> Findings
+	agreed = |a, b| {
+		marks = a.marks.map(|m|
+			match b.marks.find_first(|n| n.item == m.item) {
+				Ok(n) if m.met and !n.met => n
+				_ => m
+			})
+		{ marks, broken: a.broken.concat(b.broken.keep_if(|x| !a.broken.contains(x))), summary: b.summary, notes: a.notes.concat(b.notes.keep_if(|x| !a.notes.contains(x))) }
+	}
 
 	# ---- text -------------------------------------------------------------
 
@@ -297,3 +391,22 @@ expect Answers.commit_message({ id: "3", request: "add a flag", report: "", goal
 	== "add a flag\n\nAccepted although it had not passed everything: close enough\n\nlegion item 3"
 expect Answers.goal("# Spec\n\n- **Goal**: Print the version.\n- **Scope**: main.go") == "Print the version."
 expect Answers.goal("# SPEC\n\n## Goal\n\nAdd a pure function.\n\n## Scope\n") == "Add a pure function."
+
+# A judge's word is not enough: met needs evidence, and every item a finding.
+expect {
+	v = JsonValue.parse("{\"items\": [{\"number\": 1, \"status\": \"met\", \"evidence\": \"a.rs:3\"}, {\"number\": 2, \"status\": \"met\", \"evidence\": \" \"}, {\"number\": \"4\", \"status\": \"broken\", \"evidence\": \"gone\"}], \"summary\": \"s\", \"notes\": [\"n\"]}")
+	match v {
+		Ok(j) => {
+			f = Answers.judged(j, ["a", "b", "c", "d"])
+			f.marks.map(|m| m.met) == [True, False, False, False] and f.broken == ["d"] and f.notes == ["n"]
+			and (f.marks.get(1).map_ok(|m| m.why)) == Ok("called met without evidence")
+		}
+		Err(_) => False
+	}
+}
+expect {
+	one = |met, why| { marks: [{ item: "a", met, why }], broken: [], summary: "", notes: ["n"] }
+	Answers.agreed(one(True, "x"), one(False, "y")).marks == [{ item: "a", met: False, why: "y" }]
+	and Answers.agreed(one(True, "x"), one(True, "y")).marks == [{ item: "a", met: True, why: "x" }]
+	and Answers.agreed(one(True, "x"), one(True, "y")).notes == ["n"]
+}

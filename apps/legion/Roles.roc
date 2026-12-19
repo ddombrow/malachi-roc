@@ -5,6 +5,9 @@ import "roles/builder.md" as builder : Str
 import "roles/verifier.md" as verifier : Str
 import "roles/reviewer.md" as reviewer : Str
 import "roles/chaser.md" as chaser : Str
+import "roles/drafter.md" as drafter : Str
+import "roles/worker.md" as worker : Str
+import "roles/judge.md" as judge : Str
 
 ## legion's role prompts (`roles/*.md`), built into the binary, so legion
 ## runs from anywhere with no files beside it. A `roles/<role>.md` in
@@ -22,11 +25,14 @@ Roles := [].{
 			"verifier" => Ok(verifier)
 			"reviewer" => Ok(reviewer)
 			"chaser" => Ok(chaser)
+			"drafter" => Ok(drafter)
+			"worker" => Ok(worker)
+			"judge" => Ok(judge)
 			_ => Err(NoRole)
 		}
 }
 
 # Every agent legion starts has its prompt built in.
-expect ["scout", "spec", "checker", "builder", "verifier", "reviewer", "chaser"].all(|r| Roles.builtin(r).map_ok(|t| t.trim() != "") ?? False)
+expect ["scout", "spec", "checker", "builder", "verifier", "reviewer", "chaser", "drafter", "worker", "judge"].all(|r| Roles.builtin(r).map_ok(|t| t.trim() != "") ?? False)
 
 expect Roles.builtin("pilot") == Err(NoRole)

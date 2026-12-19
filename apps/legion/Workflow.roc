@@ -30,7 +30,7 @@
 ## ignored; anything outside the subset is refused with its line.
 Workflow := [].{
 
-	Kind : [Specify, WriteChecks, Build, Verify, Judge, Chase, Checkpoint, End]
+	Kind : [Specify, WriteChecks, Build, Verify, Judge, Chase, ListGoal, Pursue, Checkpoint, End]
 
 	Attr : { key : Str, value : Str }
 
@@ -58,7 +58,7 @@ Workflow := [].{
 	# ---- step kinds ---------------------------------------------------------
 
 	kinds : List(Kind)
-	kinds = [Specify, WriteChecks, Build, Verify, Judge, Chase, Checkpoint, End]
+	kinds = [Specify, WriteChecks, Build, Verify, Judge, Chase, ListGoal, Pursue, Checkpoint, End]
 
 	kind_name : Kind -> Str
 	kind_name = |k|
@@ -69,6 +69,8 @@ Workflow := [].{
 			Verify => "verify"
 			Judge => "judge"
 			Chase => "chase"
+			ListGoal => "checklist"
+			Pursue => "pursue"
 			Checkpoint => "checkpoint"
 			End => "end"
 		}
@@ -86,6 +88,11 @@ Workflow := [].{
 			# One attempt at a benchmark (the first round: its baseline), or the
 			# budget is spent.
 			Chase => ["continue", "done"]
+			# The goal's checklist, drafted.
+			ListGoal => ["ready"]
+			# One attempt at a goal, judged; or it is met, stuck, or out of
+			# budget.
+			Pursue => ["continue", "done"]
 			Checkpoint => ["approve", "revise", "reject", "review"]
 			End => []
 		}
@@ -319,8 +326,8 @@ Workflow := [].{
 						$problems = $problems.append("checkpoint ${n.name} offers no choices")
 					}
 					review = attr(n.attrs, "review")
-					if review != "" and review != "spec" and review != "result" {
-						$problems = $problems.append("checkpoint ${n.name}: review is spec or result, not ${review}")
+					if review != "" and review != "spec" and review != "checklist" and review != "result" {
+						$problems = $problems.append("checkpoint ${n.name}: review is spec, checklist or result, not ${review}")
 					}
 				}
 				_ =>
@@ -698,9 +705,41 @@ Workflow := [].{
 		\\  result_review -> rejected [label=reject];
 		\\}
 
+	## Pursuing a goal no benchmark measures: a checklist a human approves,
+	## then attempt after attempt, each judged against it by an agent that
+	## had no part in the work, until every item is met.
+	goal : Def
+	goal = builtin(goal_dot)
+
+	goal_dot : Str
+	goal_dot =
+		\\digraph goal {
+		\\  label="Pursue a goal: attempt, judge against the checklist, until it is met";
+		\\
+		\\  checklist        [kind=checklist, profile=judge];
+		\\  checklist_review [kind=checkpoint, review=checklist, label="checklist review"];
+		\\  pursue           [kind=pursue];
+		\\  result_review    [kind=checkpoint, review=result, label="result review"];
+		\\  accepted         [kind=end, result=accepted];
+		\\  rejected         [kind=end, result=rejected];
+		\\
+		\\  checklist -> checklist_review [label=ready];
+		\\
+		\\  checklist_review -> pursue    [label=approve, new_round=true];
+		\\  checklist_review -> checklist [label=revise];
+		\\  checklist_review -> rejected  [label=reject];
+		\\
+		\\  pursue -> pursue        [label=continue, new_round=true];
+		\\  pursue -> result_review [label=done];
+		\\
+		\\  result_review -> accepted [label=approve];
+		\\  result_review -> pursue   [label=revise, new_round=true];
+		\\  result_review -> rejected [label=reject];
+		\\}
+
 	## The built-in workflows, by name.
 	builtins : List(Def)
-	builtins = [build, chase]
+	builtins = [build, chase, goal]
 
 	builtin : Str -> Def
 	builtin = |dot|
@@ -713,6 +752,7 @@ Workflow := [].{
 
 expect Workflow.parse(Workflow.build_dot).is_ok()
 expect Workflow.parse(Workflow.chase_dot).is_ok() and Workflow.check(Workflow.chase).is_ok() and Workflow.chase.name == "chase"
+expect Workflow.parse(Workflow.goal_dot).is_ok() and Workflow.goal.name == "goal"
 expect Workflow.build.name == "build" and Workflow.start(Workflow.build) == "spec" and Workflow.build.edges.len() == 21
 
 # Attributes are read, quoted or not.
@@ -739,7 +779,7 @@ expect {
 		Ok(_) => False
 	}
 }
-expect Workflow.parse("digraph w {\n a [kind=nope];\n}") == Err(BadWorkflow("line 2: node a needs a kind: one of specify, write_checks, build, verify, judge, chase, checkpoint, end"))
+expect Workflow.parse("digraph w {\n a [kind=nope];\n}") == Err(BadWorkflow("line 2: node a needs a kind: one of specify, write_checks, build, verify, judge, chase, checklist, pursue, checkpoint, end"))
 expect Workflow.parse("digraph w {\n a -> b -> c;\n}") == Err(BadWorkflow("line 2: one edge per statement (a -> b, not a -> b -> c)"))
 expect Workflow.parse("digraph w {\n a [kind=\"specify\nx];\n}") == Err(BadWorkflow("line 2: a quoted string is not closed"))
 

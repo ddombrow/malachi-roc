@@ -59,11 +59,14 @@ Pages := [].{
 		## commit, before any agent).
 		gate_output : Str,
 		gate_round : U64,
+		## What a goal's checklist writer assumed, then what its judge noticed
+		## outside the checklist.
+		notes : Str,
 		diff : Str,
 	}
 
 	no_files : Files
-	no_files = { summary: "", spec: "", brief: "", checks: "", problems: "", baseline: "", tests_only: False, verdict: Nothing, review: Nothing, check_output: "", gate_output: "", gate_round: 0, diff: "" }
+	no_files = { summary: "", spec: "", brief: "", checks: "", problems: "", baseline: "", tests_only: False, verdict: Nothing, review: Nothing, check_output: "", gate_output: "", gate_round: 0, notes: "", diff: "" }
 
 	## The page title: legion's, with how many items wait for you.
 	title : Legion.Model -> Str
@@ -140,7 +143,16 @@ Pages := [].{
 		}
 
 	waiting_label : Pipeline.Item -> Str
-	waiting_label = |it| if Pipeline.paused(it) "paused" else if Pipeline.failed(it) "failed" else if Pipeline.reviewing(it) == OnSpec "spec" else "result"
+	waiting_label = |it| if Pipeline.paused(it) "paused" else if Pipeline.failed(it) "failed" else review_of(it)
+
+	## What a checkpoint reviews.
+	review_of : Pipeline.Item -> Str
+	review_of = |it|
+		match Pipeline.reviewing(it) {
+			OnSpec => "spec"
+			OnList => "checklist"
+			_ => "result"
+		}
 
 	## A link to an item waiting for you, labelled with what it waits for.
 	waiting_link : Pipeline.Item -> H.Html
@@ -185,7 +197,7 @@ Pages := [].{
 			flow_picker(model),
 			request_box(request, post, D.blank(request)),
 		])
-		frame(model, Some(p), "", doing, H.many([uncommitted(dirty), form, chase_form(p, Legion.gate(model, p.repo) ?? "", models), gate_form(model, p), waiting_you(model, p.items)]))
+		frame(model, Some(p), "", doing, H.many([uncommitted(dirty), form, chase_form(p, Legion.gate(model, p.repo) ?? "", models), goal_form(p, Legion.gate(model, p.repo) ?? "", models), gate_form(model, p), waiting_you(model, p.items)]))
 	}
 
 	## What legion runs as the gate now, said plainly.
@@ -228,6 +240,40 @@ Pages := [].{
 			]),
 		])
 	}
+
+	## A work order that pursues a goal no benchmark measures.
+	goal_form : Project, Str, Models -> H.Html
+	goal_form = |p, gate, models| {
+		n = p.n.to_str()
+		sig = |name| D.signal("goal${name}${n}")
+		field = |label, control, hint| H.label([H.class("field")], [H.span([H.class("name")], [H.text(label)]), control, H.span([H.class("hint")], [H.text(hint)])])
+		names = ["goal", "budget", "tokens", "provider", "modelid", "model", "judgeprovider", "judgeid", "judge"]
+		H.details([H.class("workorder chase-form"), D.preserve("open")].concat(names.map(|name| D.init_text(sig(name)))), [
+			H.summary([], [H.h2([], [H.text("Pursue a goal")])]),
+			H.p([H.class("in")], [
+				H.text("For work that is easy to recognise but hard to test: docs, cleanups, migrations. You approve a checklist first. Then one agent works on it, attempt after attempt, and a separate judge, who never sees the worker's reasoning, checks every item against the code. It ends when every item is met and a second judge agrees, when it is stuck, or when the budget is spent; then you review the result."),
+			]),
+			H.textarea([D.bind(sig("goal")), H.placeholder("The goal: what should be true of the repository when this is done, and anything the work must not touch.")], []),
+			H.div([H.class("fields")], [
+				field("budget", H.input([D.bind(sig("budget")), H.placeholder("dollars, such as 5")]), "USD for the worker and the judge together"),
+				field("token cap", H.input([D.bind(sig("tokens")), H.placeholder("none")]), "for providers that price runs at nothing"),
+				field("worker's model", model_picker(models, "", { provider: sig("provider"), id: sig("modelid"), model: sig("model") }, worker_profile), model_hint(models)),
+				field("judge's model", model_picker(models, "", { provider: sig("judgeprovider"), id: sig("judgeid"), model: sig("judge") }, judge_profile), "best from another provider than the worker's, so they do not share blind spots"),
+			]),
+			model_lists(models),
+			H.p([H.class("gate-now")], [H.text("Quality gate: "), gate_now(gate), H.span([H.class("hint")], [H.text(" Change it below.")])]),
+			H.div([H.class("actions")], [
+				H.span([H.class("hint")], [H.text("It stops for you twice: for the checklist, and at the end.")]),
+				H.button([H.class("primary"), D.on_click(D.post(["act", "goalin", n])), D.disabled_when("${D.blank(sig("goal"))} || (${D.blank(sig("budget"))} && ${D.blank(sig("tokens"))})")], [H.text("Draft the checklist")]),
+			]),
+		])
+	}
+
+	worker_profile : Str
+	worker_profile = "as the worker's profile"
+
+	judge_profile : Str
+	judge_profile = "as the judge's profile"
 
 	## The model picker's "none chosen", for a chase.
 	profile_model : Str
@@ -312,8 +358,8 @@ Pages := [].{
 	## A choice of workflow, when there is more than the built-in one.
 	flow_picker : Legion.Model -> H.Html
 	flow_picker = |model| {
-		# Chases start from their own form, which gives them a benchmark.
-		flows = Legion.workflows(model).keep_if(|d| !d.nodes.any(|n| n.kind == Chase))
+		# Chases and goals start from their own forms, which give them a budget.
+		flows = Legion.workflows(model).keep_if(|d| !d.nodes.any(|n| n.kind == Chase or n.kind == Pursue))
 		if flows.len() < 2 {
 			H.none
 		} else {
@@ -396,6 +442,7 @@ Pages := [].{
 			verdict_box("Verifier", files.verdict),
 			verdict_box("Final review", files.review),
 			chase_box(spending, models),
+			goal_box(spending, files, models),
 			checks,
 			gate,
 			baseline,
@@ -464,6 +511,7 @@ Pages := [].{
 		wrap = |children| H.section([H.class("checkpoint"), D.init_text(reason)], children)
 		hint = |children| H.p([H.class("hint")], children)
 		why = box("Why? (needed to revise; kept with the decision either way)")
+		at_list = Pipeline.reviewing(it) == OnList
 		if committing(model, it) {
 			H.section([H.class("checkpoint")], [
 				H.h2([], [H.text("Committing")]),
@@ -487,6 +535,23 @@ Pages := [].{
 			])
 		} else if Pipeline.next(it) != WaitForHuman {
 			H.none
+		} else if at_list {
+			list = list_signal(it)
+			note = D.signal("reason${list.name}")
+			version = Pipeline.version(it).to_str()
+			blank = [D.disabled_when(D.blank(note)), H.title("Say what to change first")]
+			H.section([H.class("checkpoint"), D.init_text(note), D.init(list, JsonValue.quote(list_text(it)))], [
+				H.h2([], [H.text("Approve the checklist?")]),
+				hint([H.text("The goal is met when every item is, and the judge goes by nothing else. One item a line (blank lines do not count): reword, remove or add any. Approving takes your edits as they are and starts the work.")]),
+				H.when(files.notes != "", H.div([H.class("questions md")], [H.raw(files.notes)])),
+				list_editor(it, list),
+				H.textarea([H.id(note.name), D.bind(note), H.rows(2), H.placeholder("A note: for the worker if you approve, or what to change if you ask for another draft.")], []),
+				H.div([H.class("actions")], [
+					H.button([H.class("primary"), D.on_click(D.post(["act", "list", it.id, "approve", version, list.name])), D.disabled_when(D.blank(list))], [H.text("Approve and start")]),
+					H.button([D.on_click(D.post(["act", "decide", it.id, "revise", version, note.name]))].concat(blank), [H.text("Ask for another draft")]),
+					H.button([H.class("danger"), D.on_click(D.post(["act", "decide", it.id, "reject", version, note.name]))], [H.text("Reject")]),
+				]),
+			])
 		} else if at_spec {
 			after = if files.tests_only "Approving takes the check writer's tests as the work and goes straight to verifying; no builder runs." else "Approving starts the builder against these checks; a note with it goes to the builder."
 			wrap([
@@ -526,13 +591,13 @@ Pages := [].{
 				hint([
 					H.text("Accepting commits the worktree to "),
 					H.code([], [H.text("legion/${it.id}")]),
-					H.text("; merging is up to you. Revise sends your note to the builder for another round.${review_hint}"),
+					H.text(if Pipeline.trying(it) "; merging is up to you. Revise sends your note to the agent and carries on, with the budget again." else "; merging is up to you. Revise sends your note to the builder for another round.${review_hint}"),
 				]),
 				why,
 				H.div([H.class("actions")], [
 					if ready act("approve", [H.class("primary")], "Accept") else act("approve", [H.class("warnbtn")].concat(needs_reason), "Accept anyway"),
 					act("revise", needs_reason, "Revise"),
-					H.when(!reviewed and !ready, act("review", [], "Run final review")),
+					H.when(!reviewed and !ready and !Pipeline.trying(it), act("review", [], "Run final review")),
 					act("reject", [H.class("danger")], "Reject"),
 				]),
 			])
@@ -609,6 +674,78 @@ Pages := [].{
 			])
 		}
 
+	# ---- a goal --------------------------------------------------------------
+
+	## The checklist's editor: a new box for each version of the list, so
+	## one changed elsewhere shows as it is now.
+	list_signal : Pipeline.Item -> D.Signal
+	list_signal = |it| D.signal("list${it.id}v${it.lists.len().to_str()}")
+
+	## Blank lines between the items, which saving ignores: long ones wrap.
+	list_text : Pipeline.Item -> Str
+	list_text = |it| Str.join_with(Pipeline.checklist(it), "\n\n")
+
+	list_editor : Pipeline.Item, D.Signal -> H.Html
+	list_editor = |it, list| {
+		# Tall enough for every item, wrapped: none may hide below the fold.
+		rows = Pipeline.checklist(it).fold(1, |n, line| n + line.count_utf8_bytes() // 90 + 2)
+		H.textarea([H.id("edit-${list.name}"), H.class("checklist"), D.bind(list), H.rows(rows), H.placeholder("One item a line")], [])
+	}
+
+	## A goal's progress: each checklist item with the judge's finding, the
+	## notes to the worker, and the attempts, newest first.
+	goal_box : Pipeline.Item, Files, Models -> H.Html
+	goal_box = |it, files, models|
+		if !Pipeline.pursuing(it) {
+			H.none
+		} else {
+			list = Pipeline.checklist(it)
+			at_list = Pipeline.waiting(it) and Pipeline.reviewing(it) == OnList
+			item_row = |wanted| {
+				(kind, sign, why) =
+					match Pipeline.mark(it, wanted) {
+						Ok(m) if m.met => ("met", "✓", m.why)
+						Ok(m) => ("unmet", "✗", m.why)
+						Err(_) => ("unjudged", "·", "not judged yet")
+					}
+				H.li([H.class(kind)], [H.span([H.class("sign"), H.title(if kind == "met" "met" else if kind == "unmet" "not met" else "not judged yet")], [H.text(sign)]), H.div([], [H.text(wanted), H.p([H.class("hint")], [H.text(why)])])])
+			}
+			rows = {
+				var $newest_first = []
+				for line in Chases.goal_lines(it) {
+					$newest_first = [line].concat($newest_first)
+				}
+				$newest_first
+			}
+			stop =
+				match Pipeline.stoppable(it) {
+					Ok({}) => H.button([H.class("danger small"), H.title("Stop now; you then keep the work so far, carry on, or abandon it"), D.on_click(D.post(["act", "halt", it.id]))], [H.text("Stop")])
+					Err(_) if Pipeline.stop_asked(it) and !Pipeline.waiting(it) and !Pipeline.done(it) => H.span([H.class("hint")], [H.text("Stopping…")])
+					Err(_) => H.none
+				}
+			edit = list_signal(it)
+			H.section([H.class("chase goal")], [
+				H.div([H.class("chase-head")], [H.h2([], [H.text("Goal")]), stop]),
+				H.p([H.class("chase-sum")], [H.text(if list.is_empty() "Writing the checklist first, for you to approve." else Chases.goal_summary(it))]),
+				H.when(!list.is_empty() and !at_list, H.ul([H.class("items-met")], list.map(item_row))),
+				H.when(files.notes != "" and !at_list and it.round > 0, H.div([H.class("md judge-notes")], [H.raw(files.notes)])),
+				H.when(!list.is_empty() and !at_list, steer_form(it)),
+				H.when(!rows.is_empty(), H.ul([H.class("attempts")], rows.map(|line| {
+					kind = if line.contains(" kept, not judged") "no-gain" else if line.contains(" ${Pipeline.nothing_new}") "no-gain" else if line.contains(" kept") "kept" else "undone"
+					H.li([H.class(kind)], [H.text(line)])
+				}))),
+				H.when(!list.is_empty() and !at_list and !Pipeline.done(it), H.details([H.class("tune"), D.preserve("open"), D.init(edit, JsonValue.quote(list_text(it)))], [
+					H.summary([], [H.text("Change the checklist")]),
+					list_editor(it, edit),
+					H.div([H.class("actions")], [
+						H.span([H.class("hint")], [H.text("One item a line. It applies from the next attempt; a reworded item is judged again.")]),
+						H.button([H.class("primary"), D.on_click(D.post(["act", "list", it.id, "save", Pipeline.version(it).to_str(), edit.name])), D.disabled_when(D.blank(edit))], [H.text("Save")]),
+					]),
+				])),
+				H.when(!Pipeline.done(it), tune_form(it, models)),
+			])
+		}
+
 	## Notes to the chase's agents: the ones given, and a box for another,
 	## which can end the attempt under way so the next starts with it.
 	steer_form : Pipeline.Item -> H.Html
@@ -628,7 +765,7 @@ Pages := [].{
 				H.h3([], [H.text("Steering")]),
 				H.when(!given.is_empty(), H.ul([H.class("steers")], given)),
 				H.when(!Pipeline.done(it), H.many([
-					H.textarea([H.id("steer-${it.id}-${n}"), D.bind(note), H.placeholder("A note for the chaser: where to look, what to leave alone, what to try next.")], []),
+					H.textarea([H.id("steer-${it.id}-${n}"), D.bind(note), H.placeholder("A note for the ${if Pipeline.pursuing(it) "worker" else "chaser"}: where to look, what to leave alone, what to try next.")], []),
 					H.div([H.class("actions")], [
 						H.label([H.class("hint")], [
 							H.text("For "),
@@ -654,22 +791,28 @@ Pages := [].{
 	tune_form : Pipeline.Item, Models -> H.Html
 	tune_form = |it, models| {
 		set = Chases.tunable(it.chase)
+		goal = Pipeline.pursuing(it)
 		sig = |name| D.signal("tune${name}${it.id}")
 		field = |label, name, value, hint|
 			H.label([H.class("field")], [H.span([H.class("name")], [H.text(label)]), H.input([D.bind(sig(name)), H.value(value), H.placeholder(if value == "" "none" else value)]), H.span([H.class("hint")], [H.text(hint)])])
-		inits = [("budget", set.budget), ("tokens", set.tokens), ("runs", set.runs), ("gain", set.min_gain), ("provider", model_choice(models, set.model).provider), ("modelid", model_id(model_choice(models, set.model))), ("model", model_choice(models, set.model).value)].map(|(name, value)| D.init(sig(name), JsonValue.quote(value)))
+		inits = [("budget", set.budget), ("tokens", set.tokens), ("runs", set.runs), ("gain", set.min_gain), ("provider", model_choice(models, set.model).provider), ("modelid", model_id(model_choice(models, set.model))), ("model", model_choice(models, set.model).value), ("judgeprovider", model_choice(models, set.judge).provider), ("judgeid", model_id(model_choice(models, set.judge))), ("judge", model_choice(models, set.judge).value)].map(|(name, value)| D.init(sig(name), JsonValue.quote(value)))
 		H.details([H.class("tune"), D.preserve("open")].concat(inits), [
 			H.summary([], [H.text("Change the settings")]),
 			H.div([H.class("fields")], [
-				field("budget", "budget", set.budget, "USD for the whole chase"),
+				field("budget", "budget", set.budget, if goal "USD for the worker and the judge together" else "USD for the whole chase"),
 				field("token cap", "tokens", set.tokens, "empty for none"),
-				field("runs", "runs", set.runs, "the median of this many"),
-				field("smallest gain", "gain", set.min_gain, "percent"),
+				H.when(!goal, field("runs", "runs", set.runs, "the median of this many")),
+				H.when(!goal, field("smallest gain", "gain", set.min_gain, "percent")),
 				H.label([H.class("field")], [
-					H.span([H.class("name")], [H.text("model")]),
-					model_picker(models, set.model, { provider: sig("provider"), id: sig("modelid"), model: sig("model") }, profile_model),
+					H.span([H.class("name")], [H.text(if goal "worker's model" else "model")]),
+					model_picker(models, set.model, { provider: sig("provider"), id: sig("modelid"), model: sig("model") }, if goal worker_profile else profile_model),
 					H.span([H.class("hint")], [H.text(model_hint(models))]),
 				]),
+				H.when(goal, H.label([H.class("field")], [
+					H.span([H.class("name")], [H.text("judge's model")]),
+					model_picker(models, set.judge, { provider: sig("judgeprovider"), id: sig("judgeid"), model: sig("judge") }, judge_profile),
+					H.span([H.class("hint")], [H.text(model_hint(models))]),
+				])),
 			]),
 			model_lists(models),
 			H.div([H.class("actions")], [
@@ -1351,7 +1494,9 @@ Pages := [].{
 				Verify => "verifying"
 				Judge => "reviewing"
 				Chase => "building"
-				Checkpoint => if Pipeline.reviewing(it) == OnSpec "spec_review" else "result_review"
+				ListGoal => "new"
+				Pursue => "building"
+				Checkpoint => if Pipeline.reviewing(it) == OnResult "result_review" else "spec_review"
 				End => if Pipeline.accepted(it) "accepted" else "rejected"
 			}
 		}
@@ -1378,13 +1523,15 @@ Pages := [].{
 			"This step failed; retry it or abandon the item."
 		} else {
 			match Pipeline.kind(it) {
-				Checkpoint => if Pipeline.reviewing(it) == OnSpec "Waiting for you to review the spec." else "Waiting for you to review the result."
+				Checkpoint => "Waiting for you to review the ${review_of(it)}."
 				Specify => "Writing the spec."
 				WriteChecks => "Writing and trying the checks."
 				Build => "Building."
 				Verify => "Verifying."
 				Judge => "${Workflow.title(Pipeline.here(it))}."
 				Chase => if it.round == 0 "Measuring the baseline." else "Chasing the benchmark: attempt ${it.round.to_str()}."
+				ListGoal => "Writing the goal's checklist."
+				Pursue => "Pursuing the goal: attempt ${it.round.to_str()}."
 				End => if Pipeline.accepted(it) "Accepted and committed." else "Rejected."
 			}
 		}
@@ -1398,6 +1545,8 @@ Pages := [].{
 			Verify => "Verifying"
 			Judge => "The ${Workflow.title(Pipeline.here(it))}"
 			Chase => "Chasing the benchmark"
+			ListGoal => "Writing the checklist"
+			Pursue => "Pursuing the goal"
 			_ => Workflow.title(Pipeline.here(it))
 		}
 
@@ -1405,6 +1554,7 @@ Pages := [].{
 	checkpoint_name = |c|
 		match c {
 			OnSpec => "spec"
+			OnList => "checklist"
 			OnResult => "result"
 			OnFailure => "failure"
 		}

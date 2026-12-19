@@ -156,6 +156,9 @@ fn role_of(prompt: &str) -> String {
         ("You are the verification agent", "verifier"),
         ("You are the final reviewer", "reviewer"),
         ("You are a performance engineer", "chaser"),
+        ("You are the checklist writer", "drafter"),
+        ("You are a worker", "worker"),
+        ("You are the judge", "judge"),
     ];
     let head = prompt.trim_start();
     ROLES

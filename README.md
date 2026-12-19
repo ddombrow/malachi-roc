@@ -388,12 +388,50 @@ several results become their geometric mean. Units say which way is better
   the chaser; reject ends it. The item page charts every measurement and
   lists the attempts (`Chases.roc`).
 
+### Pursuing a goal
+
+For work that is easy to recognise but hard to test (docs, cleanups,
+migrations), a work order can pursue a goal: the built-in `goal` workflow.
+
+    legion goal --budget=5 [--tokens=N] [--model=PROVIDER/MODEL] \
+                [--judge=PROVIDER/MODEL] REPO Every public function has a tested example
+
+or the project page's **Pursue a goal** form.
+
+- First the `drafter` role turns the goal into a checklist, which waits for
+  you: reword, remove or add items on the page (or with
+  `legion checklist ID FILE`, one item a line), then approve it, or ask for
+  another draft with a note.
+- Every round is then one attempt. The `worker` changes the code, legion
+  commits it and runs the quality gate, and the `judge`, in plan mode,
+  checks every item against the repository. The judge is told the goal, the
+  checklist, your notes and the diffs, never what the worker said; an item
+  counts as met only with evidence (a file and line, or a command and its
+  output), and one it skips is not met. The worker gets its findings.
+- Attempts add up: one is undone only if the gate fails or the judge says
+  its change broke an item that was met before. When a judge finds every
+  item met, a second one, not told so, has to agree.
+- It ends at the result review when every item is met, when three attempts
+  in a row met nothing new (a revise, a note or a changed checklist starts
+  that count again), when the budget is spent, or when you stop it. The
+  budget covers the worker and the judge; `steer`, `tune` (with `--judge=`)
+  and `stop` work as for a chase.
+- The checklist can change at any time, from the item's page; an item
+  reworded is judged again. What the judge notices outside the checklist is
+  shown to you and never counts against the work.
+- The worker's run is journaled as soon as it ends, so a usage limit or a
+  restart during the judging repeats only the judging.
+
+The judge (and the drafter) use the `judge` profile unless the goal names a
+model; one from another provider than the worker's is best, so that they do
+not share blind spots.
+
 ### Workflows and agent profiles
 
 An item follows a **workflow**: a graph of steps written in a subset of
 Graphviz's DOT, so any DOT tool can draw it. A node is a step (`kind` is
-`specify`, `write_checks`, `build`, `verify`, `judge`, `checkpoint` or
-`end`); an edge says where an outcome leads, and when it may be taken
+`specify`, `write_checks`, `build`, `verify`, `judge`, `chase`,
+`checklist`, `pursue`, `checkpoint` or `end`); an edge says where an outcome leads, and when it may be taken
 (`max_rounds`, `max_visits` with `since`, `not_asked`, `new_round`).
 legion's own pipeline is the built-in `build` workflow
 (`Workflow.build_dot`). Workflows live in the journal (`workflow` entries,
@@ -407,8 +445,8 @@ Profiles are configuration, in `.legion/profiles.json`, read before every
 step. A node names its profile (`profile=deep`), or one per role
 (`scout_profile=cheap`). Where a node names none, each of legion's agents
 uses the built-in profile named after it (`scout`, `spec`, `checker`,
-`builder`, `verifier`, `reviewer`), with legion's thinking levels and cost
-caps ($0.50, $1.50, $0.75, $1.00, $0.50, $0.40); any other role uses
+`builder`, `verifier`, `reviewer`, `judge`), with legion's thinking levels and cost
+caps ($0.50, $1.50, $0.75, $1.00, $0.50, $0.40, none); any other role uses
 `default`. What a profile leaves empty, `default` gives, and what that
 leaves empty keeps legion's defaults (a profile with no model anywhere uses
 `--model`). Built-in profiles can be changed but not deleted; a file

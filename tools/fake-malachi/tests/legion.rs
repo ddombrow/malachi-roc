@@ -621,6 +621,190 @@ fn a_chase_is_steered_while_it_runs() {
     assert!(models[0].contains("fake/model") && models[1].contains("fake/other-model"), "{models:?}");
 }
 
+/// A judge's answer: a status per checklist item, in order.
+fn judge(statuses: &[&str]) -> Value {
+    let items: Vec<Value> = statuses.iter().enumerate()
+        .map(|(i, s)| json!({ "number": i + 1, "status": s, "evidence": format!("looked at {} ({s})", i + 1) }))
+        .collect();
+    json!({ "answer": { "items": items, "summary": "Judged.", "notes": ["the README is thin"] } })
+}
+
+fn worker(write: Value, idea: &str) -> Value {
+    json!({ "write": write, "reply": format!("SECRET-REASONING\nIdea: {idea}\nCommit: {idea}") })
+}
+
+/// A goal in a fresh world, its checklist approved: `a` and `b`.
+fn goal_world(name: &str, gate: &str, flags: &[&str], mut script: Value) -> World {
+    script["drafter"] = json!([{ "answer": { "items": ["a.txt exists", "too much"], "questions": ["Is b wanted?"] } }]);
+    let w = World::new(name, script);
+    let repo = w.repo.to_str().unwrap().to_string();
+    w.legion(&["gate", &repo, gate]);
+    let mut args = vec!["goal"];
+    args.extend(flags);
+    args.extend([repo.as_str(), "Both files, please"]);
+    w.legion(&args);
+    let out = w.run();
+    assert!(out.contains("checklist_review (goal), round 0: waiting for a human"), "{out}");
+    let list = w.dir.join("list.txt");
+    std::fs::write(&list, "a.txt exists\n\n  b.txt exists\n").unwrap();
+    w.legion(&["checklist", "1", list.to_str().unwrap()]);
+    assert_eq!(w.legion(&["checklist", "1"]).trim(), "a.txt exists\nb.txt exists");
+    w.legion(&["decide", "1", "approve", "mind", "the", "names"]);
+    w
+}
+
+/// A goal: attempts that fail the gate or break a met item are undone, the
+/// others add up, and it ends only when two judges find everything met.
+#[test]
+fn a_goal_ends_when_two_judges_agree() {
+    let w = goal_world("goal", "test ! -e broken", &["--budget=1", "--model=fake/model", "--judge=fake/other-model"], json!({
+        "worker": [
+            worker(json!({ "a.txt": "a", "broken": "" }), "add a badly"),
+            worker(json!({ "a.txt": "a" }), "add a"),
+            worker(json!({ "b.txt": "b", "a.txt": "gone" }), "trade a for b"),
+            worker(json!({ "b.txt": "b" }), "add b"),
+            worker(json!({ "b.txt": "better b" }), "finish b"),
+        ],
+        "judge": [
+            judge(&["met", "not_met"]),
+            judge(&["broken", "met"]),
+            judge(&["met", "met"]), judge(&["met", "not_met"]),
+            judge(&["met", "met"]), judge(&["met", "met"]),
+        ],
+    }));
+    assert!(w.legion_ok(&["decide", "1", "approve"], false).contains("not waiting"));
+    w.run();
+    let shown = w.show();
+    for line in [
+        "result_review (goal), round 5: waiting for a human",
+        "#1 gate failed: add a badly",
+        "#2 kept, 1/2 met: add a",
+        "#3 undone: trade a for b. It broke: a.txt exists (looked at 1 (broken))",
+        "#4 kept, nothing new met, 1/2 met: add b",
+        "#5 kept, 2/2 met: finish b",
+        "every item is met, and a second judge agrees",
+        "[x] b.txt exists: looked at 2 (met)",
+        // 1 drafter, 5 workers, 6 judges at $0.001.
+        "spent $0.012 of $1",
+    ] {
+        assert!(shown.contains(line), "no {line:?} in:\n{shown}");
+    }
+    assert!(!shown.contains("not passed"), "{shown}");
+    assert_eq!(w.git(&["log", "--format=%s", "main..legion/1"]).trim(), "finish b\nadd b\nadd a");
+    assert_eq!(w.git(&["show", "legion/1:a.txt"]).trim(), "a");
+
+    // The judge is told the checklist, and never what the worker said.
+    for n in 1..=6 {
+        let task = w.task("judge", n);
+        assert!(task.contains("2. b.txt exists") && !task.contains("SECRET-REASONING") && !task.contains("add a"), "{task}");
+    }
+    assert!(w.task("judge", 2).contains("found these items met: 1."));
+    let calls = w.calls();
+    let of = |role: &str| calls.iter().filter(|c| c["role"] == role).cloned().collect::<Vec<_>>();
+    assert!(of("judge").iter().all(|c| c["plan_mode"] == true && c["args"].to_string().contains("fake/other-model")));
+    assert!(of("drafter").iter().all(|c| c["args"].to_string().contains("fake/other-model")));
+    assert!(of("worker").iter().all(|c| c["plan_mode"] == false && c["args"].to_string().contains("\"fake/model")));
+    // The worker is told where each item stands, and why an attempt went.
+    let first = w.task("worker", 1);
+    assert!(first.contains("[not judged yet] a.txt exists") && first.contains("mind the names"), "{first}");
+    let second = w.task("worker", 2);
+    assert!(second.contains("undone because the gate failed") && second.contains("$ test ! -e broken"), "{second}");
+    let third = w.task("worker", 3);
+    assert!(third.contains("1. [met] a.txt exists") && third.contains("2. [NOT met] b.txt exists\n   The judge: looked at 2 (not_met)"), "{third}");
+
+
+    w.legion(&["decide", "1", "approve"]);
+    assert!(w.run().contains("accepted (goal), round 5: done"));
+}
+
+/// A judge that hits a usage limit costs no work: the retry only judges.
+#[test]
+fn a_goal_interrupted_at_the_judge_only_judges_again() {
+    let w = goal_world("goal-limit", "none", &["--budget=1"], json!({
+        "worker": [worker(json!({ "a.txt": "a", "b.txt": "b" }), "add both")],
+        "judge": [{ "fail": "HTTP 429: usage limit reached (resets in 2h)" }, judge(&["met", "met"]), {"reply": "I forgot to answer"}, judge(&["met", "met"])],
+    }));
+    w.run();
+    assert!(w.show().contains("paused by a usage limit"), "{}", w.show());
+    w.legion(&["decide", "1", "revise"]);
+    w.run();
+    let shown = w.show();
+    assert!(shown.contains("#1 kept, 2/2 met: add both") && shown.contains("result_review (goal), round 1"), "{shown}");
+    assert_eq!(w.calls().iter().filter(|c| c["role"] == "worker").count(), 1);
+    assert_eq!(w.git(&["log", "--format=%s", "main..legion/1"]).trim(), "add both");
+}
+
+/// A goal that gets nowhere comes back to its human, and goes on from there.
+/// Items dropped meanwhile can finish it without another attempt.
+#[test]
+fn a_stuck_goal_asks_its_human() {
+    let w = goal_world("goal-stuck", "none", &["--budget=1"], json!({
+        "worker": [
+            worker(json!({ "a.txt": "a" }), "add a"),
+            worker(json!({ "x": "1" }), "try x"),
+            json!({ "reply": "Idea: nothing to do" }),
+            worker(json!({ "x": "2" }), "try x again"),
+            worker(json!({ "x": "3" }), "as you said"),
+        ],
+        "judge": [
+            judge(&["met", "not_met"]), judge(&["met", "not_met"]), judge(&["met", "not_met"]),
+            judge(&["met", "not_met"]), judge(&["met"]), judge(&["met"]),
+        ],
+    }));
+    w.run();
+    let shown = w.show();
+    assert!(shown.contains("stuck: the last 3 attempts met nothing new") && shown.contains("#3 no change: nothing to do"), "{shown}");
+    assert!(shown.contains("not passed: 1 of 2 checklist items are not met"), "{shown}");
+    let list = w.dir.join("list.txt");
+    // Changing the checklist at the review, then sending it on with a note.
+    w.legion(&["decide", "1", "revise", "never mind b"]);
+    std::fs::write(&list, "a.txt exists\n").unwrap();
+    w.legion(&["checklist", "1", list.to_str().unwrap()]);
+    w.run();
+    let shown = w.show();
+    assert!(shown.contains("result_review (goal), round 6: waiting for a human"), "{shown}");
+    assert!(w.task("worker", 5).contains("never mind b"));
+    assert!(!shown.contains("not passed"), "{shown}");
+}
+
+/// A note can end an attempt while the judge works; the checklist can grow
+/// meanwhile, and then the goal is not met yet.
+#[test]
+fn a_goal_is_steered_while_it_is_judged() {
+    let mut slow = judge(&["met", "met"]);
+    slow["run"] = json!("touch judging; sleep 60");
+    let mut watched = judge(&["met", "met"]);
+    watched["run"] = json!("rm -f judging; touch second; sleep 3");
+    let w = goal_world("goal-steer", "none", &["--budget=1"], json!({
+        "worker": [worker(json!({ "a.txt": "a" }), "half"), worker(json!({ "a.txt": "a", "b.txt": "b" }), "both"), worker(json!({ "c.txt": "c" }), "and c")],
+        "judge": [slow, watched, judge(&["met", "met"]), judge(&["met", "met", "met"]), judge(&["met", "met", "met"])],
+    }));
+    let trees = w.dir.join("trees");
+    let until = |name: &str| {
+        let started = std::time::Instant::now();
+        while !find(&trees, name) {
+            assert!(started.elapsed().as_secs() < 30, "no {name}:\n{}", w.show());
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    };
+    std::thread::scope(|s| {
+        let run = s.spawn(|| w.run());
+        until("judging");
+        w.legion(&["steer", "1", "--now", "do both at once"]);
+        until("second");
+        let list = w.dir.join("list.txt");
+        std::fs::write(&list, "a.txt exists\nb.txt exists\nc.txt exists\n").unwrap();
+        w.legion(&["checklist", "1", list.to_str().unwrap()]);
+        run.join().unwrap();
+    });
+    let shown = w.show();
+    assert!(shown.contains("#1 ended early: half") && shown.contains("#2 kept, 2/2 met: both") && shown.contains("#3 kept, 3/3 met: and c"), "{shown}");
+    assert!(shown.contains("result_review (goal), round 3"), "{shown}");
+    assert_eq!(w.git(&["log", "--format=%s", "main..legion/1"]).trim(), "and c\nboth");
+    assert!(w.task("worker", 2).contains("- for every attempt: do both at once"));
+    assert!(w.task("judge", 2).contains("- do both at once"));
+}
+
 /// Whether a file of this name is anywhere under `dir`.
 fn find(dir: &Path, name: &str) -> bool {
     let Ok(entries) = std::fs::read_dir(dir) else { return false };

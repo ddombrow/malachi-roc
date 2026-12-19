@@ -35,18 +35,36 @@ Pipeline := [].{
 	## its number, the budget (millionths of a dollar, and tokens for runs
 	## priced at nothing; 0: none), how many times each measurement runs, the
 	## smallest gain kept (in hundredths of a percent), and the git pathspecs
-	## locked against change. `bench` is "" for an item that chases nothing.
-	Chase : { bench : Str, metric : Str, budget_micros : U64, tokens : U64, runs : U64, min_gain_bp : U64, lock : List(Str), model : Str }
+	## locked against change. `bench` is "" for an item that chases no
+	## benchmark; one pursuing a goal uses the budget and the models only
+	## (`model` the worker's, `judge` the judge's).
+	Chase : { bench : Str, metric : Str, budget_micros : U64, tokens : U64, runs : U64, min_gain_bp : U64, lock : List(Str), model : Str, judge : Str }
 
 	no_chase : Chase
-	no_chase = { bench: "", metric: "", budget_micros: 0, tokens: 0, runs: 3, min_gain_bp: 200, lock: [], model: "" }
+	no_chase = { bench: "", metric: "", budget_micros: 0, tokens: 0, runs: 3, min_gain_bp: 200, lock: [], model: "", judge: "" }
 
 	## A chase's measurement: the baseline (round 0) or an attempt, its
 	## number as text ("" when there was none), what came of it (baseline,
 	## kept, no gain, gate failed, tampered, no change, no result) and the
 	## attempt's idea.
 	## `ended early` is an attempt cut short by a steering note.
+	##
+	## A goal's attempts are measures too: the value is how many checklist
+	## items are met ("2/5"), and the statuses are kept (something new is
+	## met), `nothing_new`, `unjudged`, undone (it broke an item), judged
+	## (nothing changed, but the work was judged again), gate failed, no
+	## change and ended early.
 	Measure : { round : U64, value : Str, status : Str, note : Str }
+
+	## A goal's checklist, as approved or changed in round `given`: the goal
+	## is met when every item is. The last one counts.
+	Listing : { given : U64, items : List(Str) }
+
+	## A judge's finding on one item, with its evidence or what is missing.
+	Mark : { item : Str, met : Bool, why : Str }
+
+	## The judge's findings on the work as kept in a round.
+	Assessment : { round : U64, marks : List(Mark) }
 
 	## A person's note to a chase: which attempt it was given in, the one
 	## it is for (0: every attempt), and what it says. Every later attempt
@@ -59,7 +77,7 @@ Pipeline := [].{
 	## A verify or judge step's verdict on a round, by the step's node.
 	Verdict : { node : Str, round : U64, pass : Bool }
 
-	Checkpoint : [OnSpec, OnResult, OnFailure]
+	Checkpoint : [OnSpec, OnList, OnResult, OnFailure]
 
 	Choice : [Approve, Revise, Reject, Review]
 
@@ -93,6 +111,8 @@ Pipeline := [].{
 		verdicts : List(Verdict),
 		chase : Chase,
 		measures : List(Measure),
+		lists : List(Listing),
+		assessments : List(Assessment),
 		steers : List(Steer),
 		## The last attempt whose chaser was given its task (`Began`): it
 		## has read the notes so far.
@@ -129,6 +149,8 @@ Pipeline := [].{
 		verdicts: [],
 		chase: no_chase,
 		measures: [],
+		lists: [],
+		assessments: [],
 		steers: [],
 		began: 0,
 		cut: 0,
@@ -192,9 +214,15 @@ Pipeline := [].{
 			Step(it.state)
 		}
 
-	## Which review a checkpoint is: of a spec, or of a result.
+	## Which review a checkpoint is: of a spec, a goal's checklist, or a
+	## result.
 	reviewing : Item -> Checkpoint
-	reviewing = |it| if Workflow.attr(here(it).attrs, "review") == "spec" OnSpec else OnResult
+	reviewing = |it|
+		match Workflow.attr(here(it).attrs, "review") {
+			"spec" => OnSpec
+			"checklist" => OnList
+			_ => OnResult
+		}
 
 	# ---- moving ---------------------------------------------------------------
 
@@ -308,6 +336,18 @@ Pipeline := [].{
 		if nodes.any(|n| n.kind == Chase) and !it.measures.any(|m| m.status == "kept") {
 			$problems = $problems.append("no attempt improved the benchmark")
 		}
+		if pursuing(it) {
+			list = checklist(it)
+			if list.is_empty() {
+				$problems = $problems.append("there is no checklist")
+			} else if !goal_met(it) {
+				$problems = $problems.append("${(list.len() - met_count(it)).to_str()} of ${list.len().to_str()} checklist items are not met")
+			}
+			match it.measures.keep_if(|m| m.status != "stopped").last() {
+				Ok(m) if m.status == unjudged => { $problems = $problems.append("the last attempt was not judged") }
+				_ => {}
+			}
+		}
 		for n in nodes {
 			if n.kind == Verify {
 				match verdict(it, n.name, it.round) {
@@ -331,6 +371,85 @@ Pipeline := [].{
 	## Whether the item chases a benchmark.
 	chasing : Item -> Bool
 	chasing = |it| it.chase.bench != ""
+
+	## Whether the item pursues a goal, judged against a checklist.
+	pursuing : Item -> Bool
+	pursuing = |it| it.flow.nodes.any(|n| n.kind == Pursue)
+
+	## Whether it makes attempts on a budget: at a benchmark or a goal.
+	trying : Item -> Bool
+	trying = |it| chasing(it) or pursuing(it)
+
+	## Statuses of a goal's kept attempts besides `kept`.
+	nothing_new : Str
+	nothing_new = "kept, nothing new met"
+
+	unjudged : Str
+	unjudged = "kept, not judged"
+
+	## How many attempts were kept: each is a commit on the branch.
+	kept : Item -> U64
+	kept = |it| it.measures.count_if(|m| m.status.starts_with("kept"))
+
+	## The goal's checklist now.
+	checklist : Item -> List(Str)
+	checklist = |it| (it.lists.last().map_ok(|l| l.items)) ?? []
+
+	## Change the checklist: trimmed, without blanks or repeats.
+	set_list : Item, List(Str) -> Try(Item, [Refused(Str)])
+	set_list = |it, given| {
+		var $items = []
+		for line in given {
+			item = line.replace_each("\n", " ").trim()
+			if item != "" and !$items.contains(item) {
+				$items = $items.append(item)
+			}
+		}
+		if !pursuing(it) {
+			Err(Refused("#${it.id} pursues no goal, so it has no checklist"))
+		} else if done(it) {
+			Err(Refused("#${it.id} is finished"))
+		} else if $items.is_empty() {
+			Err(Refused("a checklist needs at least one item"))
+		} else {
+			Ok({ ..it, lists: it.lists.append({ given: it.round, items: $items }) })
+		}
+	}
+
+	## The judge's latest finding on a checklist item. An item reworded
+	## since is a new one, not judged yet.
+	mark : Item, Str -> Try(Mark, [NotFound])
+	mark = |it, item|
+		match it.assessments.last() {
+			Ok(a) => a.marks.find_first(|m| m.item == item)
+			Err(_) => Err(NotFound)
+		}
+
+	met : Item, Str -> Bool
+	met = |it, item| (mark(it, item).map_ok(|m| m.met)) ?? False
+
+	met_count : Item -> U64
+	met_count = |it| checklist(it).count_if(|item| met(it, item))
+
+	goal_met : Item -> Bool
+	goal_met = |it| !checklist(it).is_empty() and checklist(it).all(|item| met(it, item))
+
+	## Attempts in a row that may meet nothing new before a goal comes back
+	## to a human.
+	patience : U64
+	patience = 3
+
+	## Whether a goal is stuck: its last `patience` attempts met nothing
+	## new, none of them before a human last helped (a revise, a note, or a
+	## changed checklist).
+	stuck : Item -> Bool
+	stuck = |it| {
+		from = chase_from(it)
+		noted = (it.steers.last().map_ok(|s| s.given)) ?? 0
+		listed = (it.lists.last().map_ok(|l| l.given)) ?? 0
+		recent = it.measures.keep_if(|m| m.round >= from and m.round > noted and m.round > listed and m.status != "stopped" and m.status != "ended early").take_last(patience)
+		recent.len() == patience and recent.all(|m| m.status != "kept")
+	}
 
 	## The number to beat: the last kept attempt's, else the baseline's.
 	best : Item -> Try(Measure, [NotFound])
@@ -364,9 +483,9 @@ Pipeline := [].{
 	## chasing, or it is finished, or it waits for you, or it is stopping.
 	stoppable : Item -> Try({}, [Refused(Str)])
 	stoppable = |it|
-		if !chasing(it) {
-			Err(Refused("#${it.id} is not chasing a benchmark"))
-		} else if done(it) or waiting(it) or failed(it) {
+		if !trying(it) {
+			Err(Refused("#${it.id} is not chasing a benchmark or a goal"))
+		} else if done(it) or waiting(it) or failed(it) or kind(it) == ListGoal {
 			Err(Refused("#${it.id} is not chasing now"))
 		} else if stop_asked(it) {
 			Err(Refused("#${it.id} is already stopping"))
@@ -380,7 +499,7 @@ Pipeline := [].{
 
 	## Whether an attempt's chaser has its task and its result is not in.
 	attempt_under_way : Item -> Bool
-	attempt_under_way = |it| chasing(it) and it.round > 0 and it.began == it.round and !done(it) and !waiting(it) and !failed(it)
+	attempt_under_way = |it| trying(it) and it.round > 0 and it.began == it.round and !done(it) and !waiting(it) and !failed(it)
 
 	## The next attempt that will read the notes.
 	next_attempt : Item -> U64
@@ -397,8 +516,8 @@ Pipeline := [].{
 				Next => coming
 				Attempt(n) => n
 			}
-		if !chasing(it) {
-			Err(Refused("#${it.id} is not chasing a benchmark"))
+		if !trying(it) {
+			Err(Refused("#${it.id} is not chasing a benchmark or a goal"))
 		} else if done(it) {
 			Err(Refused("#${it.id} is finished"))
 		} else if note.trim() == "" {
@@ -807,4 +926,30 @@ expect {
 		Ok(ok1 and ok2 and ok3 and ok4)
 	}
 	check() == Ok(True)
+}
+
+# A goal is met when the latest judgement says so of every item on the
+# checklist as it is now; a reworded item has to be judged again.
+expect {
+	goal = { ..Pipeline.new("1", "x", Workflow.goal), state: "pursue", round: 1 }
+	check = || {
+		listed = Pipeline.set_list(goal, [" a ", "", "b", "a"])?
+		ok1 = Pipeline.checklist(listed) == ["a", "b"] and !Pipeline.goal_met(listed) and Pipeline.readiness(listed) == ["2 of 2 checklist items are not met"]
+		judged = { ..listed, assessments: [{ round: 1, marks: [{ item: "a", met: True, why: "f:1" }, { item: "b", met: True, why: "f:2" }] }] }
+		ok2 = Pipeline.goal_met(judged) and Pipeline.readiness(judged).is_empty()
+		reworded = Pipeline.set_list(judged, ["a", "b and c"])?
+		ok3 = !Pipeline.goal_met(reworded) and Pipeline.met_count(reworded) == 1
+		ok4 = Pipeline.set_list(goal, [" "]).is_err() and Pipeline.set_list(Pipeline.new("2", "x", Workflow.chase), ["a"]).is_err()
+		Ok(ok1 and ok2 and ok3 and ok4)
+	}
+	check() == Ok(True)
+}
+
+# Three attempts in a row that meet nothing new stop a goal, unless a human
+# helped since.
+expect {
+	tried = |round, status| { round, value: "1/3", status, note: "" }
+	goal = { ..Pipeline.new("1", "x", Workflow.goal), state: "pursue", round: 5, lists: [{ given: 0, items: ["a", "b", "c"] }], measures: [tried(1, "kept"), tried(2, Pipeline.nothing_new), tried(3, "gate failed"), tried(4, "undone")] }
+	helped = { ..goal, steers: [{ given: 3, round: 0, note: "look at x" }] }
+	Pipeline.stuck(goal) and !Pipeline.stuck(helped) and !Pipeline.stuck({ ..goal, measures: goal.measures.append(tried(5, "kept")) }) and Pipeline.kept(goal) == 2
 }

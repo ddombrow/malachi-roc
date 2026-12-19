@@ -127,6 +127,8 @@ Legion := [].{
 			Paused(e) => change(model, e.id, |it| Pipeline.pause(it, e.until_ms))
 			Chasing(e) => change(model, e.id, |it| Ok({ ..it, chase: e.chase }))
 			Steered(e) => change(model, e.id, |it| Pipeline.steer(it, e.target, e.now, e.note))
+			Listed(e) => change(model, e.id, |it| Pipeline.set_list(it, e.items))
+			Assessed(e) => change(model, e.id, |it| Ok({ ..it, assessments: it.assessments.append({ round: e.round, marks: e.marks }) }))
 			Began(e) => change(model, e.id, |it| Ok({ ..it, began: e.round }))
 			Measured(e) => change(model, e.id, |it| Ok({ ..it, measures: it.measures.append(e.measure) }))
 		}
@@ -367,7 +369,7 @@ expect {
 		match model {
 			Ok(m) =>
 				match m.items {
-					[it] => it.state == "build" and it.flow.version == 1 and Legion.workflows(m).map(|d| d.name) == ["build", "chase", "quick"]
+					[it] => it.state == "build" and it.flow.version == 1 and Legion.workflows(m).map(|d| d.name) == ["build", "chase", "goal", "quick"]
 					_ => False
 				}
 			Err(_) => False

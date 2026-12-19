@@ -348,3 +348,13 @@ details.chase-form textarea { min-height: 70px; }
 .chase .steer p.hint { margin: 6px 0 0; }
 ul.steers { list-style: none; margin: 0 0 8px; padding: 0; font-size: 13px; }
 ul.steers li { padding: 3px 0 3px 10px; border-left: 3px solid var(--accent); margin-bottom: 3px; white-space: pre-wrap; }
+
+/* A goal: its checklist with the judge's findings, and the editor for it. */
+ul.items-met { list-style: none; margin: 0 0 14px; padding: 0; }
+ul.items-met li { display: flex; gap: 10px; padding: 7px 0; border-bottom: 1px solid var(--line); }
+ul.items-met li p.hint { margin: 2px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+ul.items-met .sign { width: 1.2em; text-align: center; font-weight: 700; color: var(--muted); }
+ul.items-met .met .sign { color: var(--ok); }
+ul.items-met .unmet .sign { color: var(--bad); }
+textarea.checklist { width: 100%; field-sizing: content; margin: 8px 0; line-height: 1.6; }
+.goal .judge-notes { border-left: 3px solid var(--line); padding-left: 12px; margin-bottom: 14px; font-size: 13px; }

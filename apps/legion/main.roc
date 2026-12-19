@@ -37,12 +37,16 @@ usage =
 	\\  new [--workflow=W] REPO REQUEST    start an item for the git repository REPO (workflow build)
 	\\  chase [--budget=DOLLARS] [--tokens=N] [--metric=SEL] [--runs=3] [--min-gain=2] [--lock=PATHSPEC]... [--model=PROVIDER/MODEL] REPO BENCH GOAL
 	\\                                     chase a benchmark: attempts until the budget is spent; BENCH is the command
-	\\  stop ID                            end a chase after its current attempt, for the result review
+	\\  goal [--budget=DOLLARS] [--tokens=N] [--model=PROVIDER/MODEL] [--judge=PROVIDER/MODEL] REPO GOAL
+	\\                                     pursue a goal: you approve a checklist, then attempts until a judge finds
+	\\                                     every item met; --model is the worker's
+	\\  checklist ID [FILE]                show a goal's checklist, or set it from FILE, one item a line
+	\\  stop ID                            end a chase or goal after its current attempt, for the result review
 	\\  steer ID [--now] [--attempt=N|next] NOTE
-	\\                                     a note for a chase's agents: for every attempt, or one; --now ends the attempt
+	\\                                     a note for a chase's or goal's agents: for every attempt, or one; --now ends the attempt
 	\\                                     under way, so the next one starts with the note
-	\\  tune ID [--budget=DOLLARS] [--tokens=N] [--runs=N] [--min-gain=PERCENT] [--model=PROVIDER/MODEL|default]
-	\\                                     change a running chase's settings, from its next attempt
+	\\  tune ID [--budget=DOLLARS] [--tokens=N] [--runs=N] [--min-gain=PERCENT] [--model=PROVIDER/MODEL|default] [--judge=...]
+	\\                                     change a running chase's or goal's settings, from its next attempt
 	\\                                     (go test -bench, cargo bench, hyperfine), SEL picks its number ("BenchmarkX ns/op")
 	\\  gate REPO [CMD|none]               show or set the repository's quality gate, run on each round's work
 	\\  workflow NAME FILE.dot             define a workflow, or its next version, from DOT
@@ -137,6 +141,62 @@ main! = |args| {
 					if Legion.gate(m, top).is_err() created.append(Gated({ repo: top, cmd: found.cmd })) else created
 				}
 			}
+			["goal", .. as given] => {
+				flags = given.keep_if(|a| a.starts_with("--"))
+				(repo, words) =
+					match given.keep_if(|a| !a.starts_with("--")) {
+						[r, .. as w] if w.len() > 0 => (r, w)
+						_ => {
+							Stderr.line!(usage)?
+							return Err(Exit(2))
+						}
+					}
+				value = |name| flags.find_first(|f| f.starts_with("--${name}=")).map_ok(|f| f.drop_prefix("--${name}=")) ?? ""
+				chase =
+					match Chases.goal_settings({ budget: value("budget"), tokens: value("tokens"), model: value("model"), judge: value("judge") }) {
+						Ok(c) => c
+						Err(why) => {
+							Stderr.line!(why)?
+							return Err(Exit(2))
+						}
+					}
+				top =
+					match Cmd.exec!({ ..Cmd.new("git", ["rev-parse", "--show-toplevel"]), cwd: repo }) {
+						Ok(out) => out.trim()
+						Err(_) => {
+							Stderr.line!("${repo} is not a git repository")?
+							return Err(Exit(2))
+						}
+					}
+				found = Gate.detect!(top)
+				if Legion.gate(model, top).is_err() Stdout.line!(gate_line(top, found))? else {}
+				|m| {
+					id = Legion.next_id(m)
+					created = [Created({ id, repo: top, request: Str.join_with(words, " "), workflow: "goal" }), Chasing({ id, chase })]
+					if Legion.gate(m, top).is_err() created.append(Gated({ repo: top, cmd: found.cmd })) else created
+				}
+			}
+			["checklist", id] => {
+				match Legion.find(model, id) {
+					Ok(it) =>
+						for item in Pipeline.checklist(it) {
+							Stdout.line!(item)?
+						}
+					Err(Refused(why)) => {
+						Stderr.line!(why)?
+						return Err(Exit(1))
+					}
+				}
+				return Ok({})
+			}
+			["checklist", id, file] =>
+				match File.read!(file) {
+					Ok(text) => |_| [Listed({ id, items: Str.split_on(text, "\n") })]
+					Err(_) => {
+						Stderr.line!("cannot read ${file}")?
+						return Err(Exit(2))
+					}
+				}
 			["add", repo] => {
 				top =
 					match Cmd.exec!({ ..Cmd.new("git", ["rev-parse", "--show-toplevel"]), cwd: repo }) {
@@ -203,7 +263,7 @@ main! = |args| {
 		}
 	# Work starts from the last commit: say what it leaves out.
 	match rest {
-		["new", .. as given] | ["chase", .. as given] =>
+		["new", .. as given] | ["chase", .. as given] | ["goal", .. as given] =>
 			match given.keep_if(|a| !a.starts_with("--")).first() {
 				Ok(repo) => {
 					dirty = Site.uncommitted!(repo)
@@ -375,6 +435,7 @@ chase_of = |flags, bench| {
 		min_gain: value("min-gain"),
 		lock: flags.keep_if(|f| f.starts_with("--lock=")).map(|f| f.drop_prefix("--lock=")),
 		model: value("model"),
+		judge: "",
 	})
 }
 
@@ -442,10 +503,10 @@ command = |model, args| {
 		["tune", id, .. as flags] if !flags.is_empty() => {
 			it = item(id)?
 			value = |name| flags.find_first(|f| f.starts_with("--${name}=")).map_ok(|f| f.drop_prefix("--${name}=")) ?? ""
-			if !Pipeline.chasing(it) {
-				Err(Usage("#${id} is not chasing a benchmark"))
+			if !Pipeline.trying(it) {
+				Err(Usage("#${id} is not chasing a benchmark or a goal"))
 			} else {
-				match Chases.tune(it.chase, { budget: value("budget"), tokens: value("tokens"), runs: value("runs"), min_gain: value("min-gain"), model: value("model") }) {
+				match Chases.tune(it.chase, { budget: value("budget"), tokens: value("tokens"), runs: value("runs"), min_gain: value("min-gain"), model: value("model"), judge: value("judge") }) {
 					Ok(chase) => Ok(Record(Chasing({ id, chase })))
 					Err(why) => Err(Usage(why))
 				}
@@ -487,6 +548,25 @@ show! = |model, id|
 						Err(NoBaseline) => {}
 					}
 					for line in Chases.lines(it) {
+						Stdout.line!("    ${line}")?
+					}
+				}
+				if Pipeline.pursuing(it) {
+					t = Chases.tunable(it.chase)
+					Stdout.line!("  settings: budget ${if t.budget == "" "none" else "$${t.budget}"}, token cap ${if t.tokens == "" "none" else t.tokens}${if t.model == "" "" else ", worker ${t.model}"}${if t.judge == "" "" else ", judge ${t.judge}"}")?
+					for s in it.steers {
+						Stdout.line!("  note for ${Chases.steer_for(s)}: ${s.note}")?
+					}
+					Stdout.line!("  ${Chases.goal_summary(it)}")?
+					for item in Pipeline.checklist(it) {
+						Stdout.line!(
+							match Pipeline.mark(it, item) {
+								Ok(m) => "    [${if m.met "x" else " "}] ${item}: ${m.why.replace_each("\n", " ")}"
+								Err(_) => "    [ ] ${item}"
+							},
+						)?
+					}
+					for line in Chases.goal_lines(it) {
 						Stdout.line!("    ${line}")?
 					}
 				}

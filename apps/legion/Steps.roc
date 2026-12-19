@@ -40,6 +40,8 @@ Steps := [].{
 				Verify => verify!(ctx, item)?
 				Judge => review!(ctx, item)?
 				Chase => chase!(ctx, item)?
+				ListGoal => draft_list!(ctx, item)?
+				Pursue => pursue!(ctx, item)?
 				_ => return Err(WorkFailed("nothing runs at ${item.state}"))
 			}
 		Ok(based.concat(rest))
@@ -70,8 +72,8 @@ Steps := [].{
 	## The commit an accepted result asked for, on the item's branch.
 	commit! : Work.Ctx, Pipeline.Item, { override : Bool, reason : Str } => Try(List(Journal.Entry), [WorkFailed(Str)])
 	commit! = |ctx, it, c| {
-		# A chase commits each attempt it keeps as it goes.
-		if Pipeline.chasing(it) {
+		# A chase, or a goal, commits each attempt it keeps as it goes.
+		if Pipeline.trying(it) {
 			return Ok([Committed({ id: it.id })])
 		}
 		message = Answers.commit_message({
@@ -404,14 +406,7 @@ Steps := [].{
 				}
 			judging = { ..mine, doing: { ..mine.doing, spent: got.spent } }
 			Work.write!("${Work.logs_dir(ctx, it)}/chaser-${round}.md", reply)?
-			idea = said_line(reply, "Idea:")
-			# A subject in brackets or angles is the chaser saying it has none.
-			subject =
-				match said_line(reply, "Commit:") {
-					s if s.starts_with("(") or s.starts_with("<") or s.starts_with("[") => ""
-					s => s
-				}
-			note = if idea != "" idea else subject
+			{ note, subject } = account(reply)
 			touched = Work.locked_changes!(ctx, it, c.lock)?
 			if !touched.is_empty() {
 				Work.undo!(ctx, it)?
@@ -422,7 +417,7 @@ Steps := [].{
 			}
 			# Commit the attempt first: whatever measuring leaves behind is not
 			# part of it.
-			Work.commit!(ctx, it, if subject != "" subject else if idea != "" idea else "Attempt ${round}")?
+			Work.commit!(ctx, it, if subject != "" subject else "Attempt ${round}")?
 			gate =
 				if ctx.gate == "" {
 					{ passed: True, entries: [] }
@@ -481,11 +476,16 @@ Steps := [].{
 			Err(Refused(why)) => return Err(WorkFailed(why))
 			Err(SiteFailed(why)) => return Err(WorkFailed(why))
 		}
+		reload!(ctx, it)
+	}
+
+	## The item as the journal has it now.
+	reload! : Work.Ctx, Pipeline.Item => Try(Pipeline.Item, [WorkFailed(Str)])
+	reload! = |ctx, it|
 		match Site.load!(ctx.home) {
 			Ok(model) => Legion.find(model, it.id).map_err(|Refused(why)| WorkFailed(why))
 			Err(SiteFailed(why)) => Err(WorkFailed(why))
 		}
-	}
 
 	## What the chaser is told: the goal, the benchmark, the number to beat
 	## and every earlier attempt.
@@ -500,9 +500,29 @@ Steps := [].{
 		history = if attempts.is_empty() "None yet: this is the first." else Str.join_with(attempts.take_last(40), "\n")
 		locked = if c.lock.is_empty() "" else "\nLocked (never change these; git pathspecs): ${Str.join_with(c.lock, ", ")}"
 		feedback = if it.feedback == "" "" else "\n\n${it.feedback}"
-		notes = Chases.steering(it)
-		steering = if notes.is_empty() "" else "\n\nSteering from the person you work for. Follow it: it comes before your own ideas and before the rule above, and where two notes disagree the later one wins. A note for another attempt is there so you know the plan.\n${Str.join_with(notes, "\n")}"
+		steering = steering_text(it)
 		"Goal: ${it.request}\n\nBenchmark: `${c.bench}`, run from the repository root. legion follows ${follows} (${unit}, ${direction} is better), the median of ${c.runs.to_str()} runs.\nBaseline: ${baseline}. Best so far, to beat: ${Bench.show(best)}. legion keeps a change only if it improves on that by at least ${gain}%.${locked}\n\nEarlier attempts (each one's gain is on the best at the time):\n${history}\n\nDo not repeat an earlier idea, under the same or another name, unless you say what is different this time and why it should do better; an attempt marked worth trying again is the exception.\n\nThis is attempt ${it.round.to_str()}.${steering}${feedback}"
+	}
+
+	## What the person's notes say to an attempt's agent ("" for none).
+	steering_text : Pipeline.Item -> Str
+	steering_text = |it| {
+		notes = Chases.steering(it)
+		if notes.is_empty() "" else "\n\nSteering from the person you work for. Follow it: it comes before your own ideas and before the rule above, and where two notes disagree the later one wins. A note for another attempt is there so you know the plan.\n${Str.join_with(notes, "\n")}"
+	}
+
+	## What an attempt's reply says it did: its idea, and its commit's
+	## subject (a subject in brackets or angles is the agent saying it has
+	## none).
+	account : Str -> { note : Str, subject : Str }
+	account = |reply| {
+		idea = said_line(reply, "Idea:")
+		subject =
+			match said_line(reply, "Commit:") {
+				s if s.starts_with("(") or s.starts_with("<") or s.starts_with("[") => ""
+				s => s
+			}
+		{ note: if idea != "" idea else subject, subject: if subject != "" subject else idea }
 	}
 
 	## The text after `label` on the reply's last line starting with it.
@@ -517,6 +537,297 @@ Steps := [].{
 		}
 		$found
 	}
+
+	# ---- pursuing a goal -------------------------------------------------
+
+	## The goal's checklist, for a human to approve, change or send back.
+	draft_list! : Work.Ctx, Pipeline.Item => Try(List(Journal.Entry), [WorkFailed(Str)])
+	draft_list! = |ctx, it| {
+		c = it.chase
+		if c.budget_micros == 0 and c.tokens == 0 {
+			return Err(WorkFailed("item ${it.id} has no budget; start a goal with legion goal, or from its project's page"))
+		}
+		tree = Work.wt(ctx, it)
+		before = Pipeline.checklist(it)
+		revising = if before.is_empty() "" else "\n\nYour checklist so far, perhaps edited by the person since:\n${numbered(before)}"
+		feedback = if it.feedback == "" "" else "\n\n${it.feedback}"
+		mine = { ..ctx, chosen_model: c.judge, doing: { ..ctx.doing, since_ms: Clock.now_ms!({}) } }
+		got = Work.try_ask_for!(mine, "drafter", tree, "The goal, in the person's words:\n\n${it.request}${revising}${feedback}", Answers.checklist_answer)?
+		note_run!(ctx, it, "drafter", got.reply.is_ok(), got.spent)?
+		reply = got.reply.map_err(|why| WorkFailed("the drafter: ${why}"))?
+		n = (it.lists.len() + 1).to_str()
+		Work.write!("${Work.logs_dir(ctx, it)}/drafter-${n}.md", reply)?
+		draft = Answers.checklist(got.answer)
+		if draft.items.is_empty() {
+			return Err(WorkFailed("the drafter gave no checklist"))
+		}
+		asks = if draft.questions.is_empty() "" else "The checklist writer assumed, or asks:\n\n${Str.join_with(draft.questions.map(|q| "- ${q}"), "\n")}\n"
+		Work.write!("${Work.spec_dir(ctx, it)}/notes.md", asks)?
+		Ok([
+			Listed({ id: it.id, items: draft.items }),
+			Noted({ id: it.id, feedback: "" }),
+			Fired({ id: it.id, trigger: "ready", note: "" }),
+		])
+	}
+
+	## One attempt at a goal: the worker changes the code, legion commits it
+	## and runs the gate, and a judge who saw none of the worker's reasoning
+	## checks every item of the checklist. The commit goes if the gate fails
+	## or the attempt broke an item that was met; otherwise it stays, and
+	## the next attempt builds on it. The goal ends when every item is met
+	## and a second judge agrees, or it is stuck, or the budget is spent.
+	pursue! : Work.Ctx, Pipeline.Item => Try(List(Journal.Entry), [WorkFailed(Str)])
+	pursue! = |ctx, it| {
+		if Pipeline.checklist(it).is_empty() {
+			return Err(WorkFailed("item ${it.id} has no checklist to judge it by"))
+		}
+		tree = Work.wt(ctx, it)
+		round = it.round.to_str()
+		attempt = |status, note| Measured({ id: it.id, measure: { round: it.round, value: "", status, note } })
+		go_on = Fired({ id: it.id, trigger: "continue", note: "" })
+		kept = Pipeline.kept(it)
+		finish! = |why| {
+			Work.write!("${Work.dir(ctx, it)}/review/diff-${round}.patch", Work.diff!(ctx, it)?)?
+			Ok([Fired({ id: it.id, trigger: "done", note: why })])
+		}
+		# The worker did its part of this attempt and its commit is there,
+		# but the judging did not finish (a usage limit, or legion stopped):
+		# only the judging is left.
+		unjudged = it.runs.any(|r| r.role == "worker" and r.round == it.round and r.ok) and Work.ahead!(ctx, it)? == kept + 1
+		if unjudged and !Pipeline.cut_asked(it) {
+			Work.undo!(ctx, it)?
+			return judge_attempt!(ctx, it, True)
+		}
+		_ = Work.settle!(ctx, it, kept)?
+		tries = Pipeline.spent_since_decision(it).attempts.to_str()
+		if Pipeline.stop_asked(it) {
+			finish!("stopped by you after ${tries} attempts, spent ${Chases.spent(it)}")
+		} else if Pipeline.cut_asked(it) {
+			Ok([attempt("ended early", ""), go_on])
+		} else if Pipeline.goal_met(it) and Pipeline.chase_from(it) != it.round {
+			# Met as the checklist now stands (someone changed it), but not yet
+			# judged as a whole.
+			judge_attempt!(ctx, it, False)
+		} else if Pipeline.stuck(it) {
+			finish!("stuck: the last ${Pipeline.patience.to_str()} attempts met nothing new; spent ${Chases.spent(it)}")
+		} else if Pipeline.budget_spent(it) {
+			finish!("budget spent: ${Chases.spent(it)}, ${tries} attempts")
+		} else {
+			told = begin!(ctx, it)?
+			mine = { ..ctx, chosen_model: told.chase.model, doing: { ..ctx.doing, since_ms: Clock.now_ms!({}) } }
+			got = Work.try_ask!(mine, "worker", tree, worker_task!(ctx, told))?
+			reply =
+				match got.reply {
+					Ok(text) => text
+					Err(why) => {
+						note_run!(ctx, it, "worker", False, got.spent)?
+						Work.undo!(ctx, it)?
+						return if why == Work.stopped_note {
+							done = finish!("stopped by you after ${tries} attempts")?
+							Ok(stop_noted!(ctx, it)?.concat(done))
+						} else if why == Work.cut_note {
+							Ok([attempt("ended early", ""), go_on])
+						} else {
+							Err(WorkFailed("the worker: ${why}"))
+						}
+					}
+				}
+			Work.write!("${Work.logs_dir(ctx, it)}/worker-${round}.md", reply)?
+			said = account(reply)
+			changed = Work.changed!(ctx, it)?
+			# Commit before journaling the run: together they say that only the
+			# judging is left.
+			if changed {
+				Work.commit!(ctx, it, if said.subject != "" said.subject else "Attempt ${round}")?
+			} else {}
+			note_run!(ctx, it, "worker", True, got.spent)?
+			if changed {
+				judge_attempt!(ctx, told, True)
+			} else if Pipeline.checklist(told).all(|item| Pipeline.mark(told, item).is_ok()) {
+				Ok([attempt("no change", said.note), go_on])
+			} else {
+				# The worker finds nothing to do, and no judge has looked yet.
+				judge_attempt!(ctx, told, False)
+			}
+		}
+	}
+
+	## The gate and the judges on the work as it is, and what comes of the
+	## attempt. `committed`: the attempt's change is the last commit.
+	judge_attempt! : Work.Ctx, Pipeline.Item, Bool => Try(List(Journal.Entry), [WorkFailed(Str)])
+	judge_attempt! = |given, it, committed| {
+		ctx = { ..given, chosen_model: it.chase.judge, doing: { ..given.doing, since_ms: Clock.now_ms!({}) } }
+		tree = Work.wt(ctx, it)
+		round = it.round.to_str()
+		did = if committed account(Work.read_or_empty!("${Work.logs_dir(ctx, it)}/worker-${round}.md")).note else ""
+		attempt = |value, status, note| Measured({ id: it.id, measure: { round: it.round, value, status, note } })
+		go_on = Fired({ id: it.id, trigger: "continue", note: "" })
+		drop! = || if committed Work.drop_commit!(ctx, it) else Work.undo!(ctx, it)
+		gate =
+			if ctx.gate == "" or !committed {
+				{ passed: True, entries: [] }
+			} else {
+				g =
+					match Work.run_gate!(ctx, tree) {
+						Err(WorkFailed(why)) if why == Work.cut_note => {
+							drop!()?
+							return Ok([attempt("", "ended early", did), go_on])
+						}
+						other => other?
+					}
+				Work.write!("${Work.logs_dir(ctx, it)}/gate-${round}.txt", g.output)?
+				{ passed: g.passed, entries: [Checked({ id: it.id, gate: True, round: it.round, passed: g.passed, tampered: False })] }
+			}
+		if !gate.passed {
+			drop!()?
+			return Ok(gate.entries.concat([attempt("", "gate failed", did), go_on]))
+		}
+		# Whatever the gate left behind is not the work.
+		Work.undo!(ctx, it)?
+		diff = "${Work.dir(ctx, it)}/review/diff-${round}.patch"
+		Work.write!(diff, Work.diff!(ctx, it)?)?
+		Work.place!(tree, diff, ".legion/goal.patch")?
+		if committed {
+			last = "${Work.dir(ctx, it)}/review/attempt-${round}.patch"
+			Work.write!(last, Work.last_diff!(ctx, it)?)?
+			Work.place!(tree, last, ".legion/attempt.patch")?
+		} else {}
+		findings =
+			match judge_twice!(ctx, it, tree, committed) {
+				Ok(f) => f
+				Err(WorkFailed(why)) if why == Work.cut_note => {
+					drop!()?
+					return Ok(gate.entries.concat([attempt("", "ended early", did), go_on]))
+				}
+				# Stopped with the work done and past the gate: it stays, for the
+				# human to judge.
+				Err(WorkFailed(why)) if why == Work.stopped_note => {
+					Work.undo!(ctx, it)?
+					left = if committed [attempt("", Pipeline.unjudged, did)] else []
+					return Ok(gate.entries.concat(left).concat(stop_noted!(ctx, it)?).append(Fired({ id: it.id, trigger: "done", note: "stopped by you while the judge was working" })))
+				}
+				Err(other) => return Err(other)
+			}
+		Work.undo!(ctx, it)?
+		broke = findings.marks.keep_if(|m| findings.broken.contains(m.item) and Pipeline.met(it, m.item))
+		if committed and !broke.is_empty() {
+			drop!()?
+			what = Str.join_with(broke.map(|m| "${m.item} (${m.why})"), "; ")
+			return Ok(gate.entries.concat([attempt("", "undone", "${if did == "" "" else "${did}. "}It broke: ${what}"), go_on]))
+		}
+		marks = findings.marks
+		tally = "${marks.count_if(|m| m.met).to_str()}/${marks.len().to_str()}"
+		progress = marks.any(|m| m.met and !Pipeline.met(it, m.item))
+		status = if !committed "judged" else if progress "kept" else Pipeline.nothing_new
+		assessed = [Assessed({ id: it.id, round: it.round, marks }), attempt(tally, status, if committed did else findings.summary)]
+		notes = if findings.notes.is_empty() "" else "Outside the checklist, the judge noticed:\n\n${Str.join_with(findings.notes.map(|n| "- ${n}"), "\n")}\n"
+		Work.write!("${Work.spec_dir(ctx, it)}/notes.md", notes)?
+		# The checklist may have changed while the attempt ran.
+		now = reload!(ctx, it)?
+		met = marks.all(|m| m.met) and Pipeline.goal_met({ ..now, assessments: [{ round: it.round, marks }] })
+		last = if met Fired({ id: it.id, trigger: "done", note: "every item is met, and a second judge agrees" }) else go_on
+		Ok(gate.entries.concat(assessed).append(last))
+	}
+
+	## A judge's findings; when it finds every item met, a second judge,
+	## who is not told so, has to agree.
+	judge_twice! : Work.Ctx, Pipeline.Item, Str, Bool => Try(Answers.Findings, [WorkFailed(Str)])
+	judge_twice! = |ctx, it, tree, committed| {
+		first = judge!(ctx, it, tree, committed, "1")?
+		if first.marks.all(|m| m.met) {
+			second = judge!(ctx, it, tree, committed, "2")?
+			Ok(Answers.agreed(first, second))
+		} else {
+			Ok(first)
+		}
+	}
+
+	## One judge's findings. One that ends without an answer is asked again,
+	## once.
+	judge! : Work.Ctx, Pipeline.Item, Str, Bool, Str => Try(Answers.Findings, [WorkFailed(Str)])
+	judge! = |ctx, it, tree, committed, which| {
+		items = Pipeline.checklist(it)
+		var $why = ""
+		for _ in [1, 2] {
+			got = Work.try_ask_for!(ctx, "judge", tree, judge_task(ctx.gate, it, committed), Answers.judge_answer)?
+			note_run!(ctx, it, "judge", got.reply.is_ok(), got.spent)?
+			reply =
+				match got.reply {
+					Ok(text) => text
+					Err(why) => return Err(WorkFailed(if why == Work.cut_note or why == Work.stopped_note why else "the judge: ${why}"))
+				}
+			log = "${Work.logs_dir(ctx, it)}/judge-${it.round.to_str()}-${which}"
+			Work.write!("${log}.md", reply)?
+			match got.answer {
+				Ok(v) => {
+					Work.write!("${log}.json", v.encode())?
+					return Ok(Answers.judged(v, items))
+				}
+				Err(NoAnswer(why)) => { $why = why }
+			}
+		}
+		Err(WorkFailed("the judge gave no findings (${$why})"))
+	}
+
+	## Journal an agent's run now, not with the step's results: what it
+	## spent counts even if the step then fails.
+	note_run! : Work.Ctx, Pipeline.Item, Str, Bool, Pipeline.Spent => Try({}, [WorkFailed(Str)])
+	note_run! = |ctx, it, role, ok, spent|
+		match Site.record!(ctx.home, [Ran({ id: it.id, role, round: it.round, ok, spent })]) {
+			Ok({}) => Ok({})
+			Err(Refused(why)) => Err(WorkFailed(why))
+			Err(SiteFailed(why)) => Err(WorkFailed(why))
+		}
+
+	## The entry that says someone stopped it, unless their asking already
+	## journaled it.
+	stop_noted! : Work.Ctx, Pipeline.Item => Try(List(Journal.Entry), [WorkFailed(Str)])
+	stop_noted! = |ctx, it| {
+		now = reload!(ctx, it)?
+		Ok(if Pipeline.stop_asked(now) [] else [Measured({ id: it.id, measure: Pipeline.stop_measure(it) })])
+	}
+
+	## What the worker is told: the goal, where each item stands, and the
+	## earlier attempts.
+	worker_task! : Work.Ctx, Pipeline.Item => Str
+	worker_task! = |ctx, it| {
+		standing = Pipeline.checklist(it).map_with_index(|item, i| {
+			n = (i + 1).to_str()
+			match Pipeline.mark(it, item) {
+				Ok(m) if m.met => "${n}. [met] ${item}"
+				Ok(m) => "${n}. [NOT met] ${item}\n   The judge: ${m.why}"
+				Err(_) => "${n}. [not judged yet] ${item}"
+			}
+		})
+		attempts = Chases.goal_history(it)
+		history = if attempts.is_empty() "None yet: this is the first." else Str.join_with(attempts.take_last(40), "\n")
+		gate = if ctx.gate == "" "The repository has no quality gate." else "Quality gate, which every attempt must pass: `${ctx.gate}`, run from the repository root."
+		failed =
+			match it.measures.last() {
+				Ok(m) if m.status == "gate failed" => {
+					lines = Str.split_on(Work.read_or_empty!("${Work.logs_dir(ctx, it)}/gate-${m.round.to_str()}.txt"), "\n")
+					"\n\nThe last attempt was undone because the gate failed. The end of its output:\n\n${Str.join_with(lines.take_last(60), "\n")}"
+				}
+				_ => ""
+			}
+		feedback = if it.feedback == "" "" else "\n\n${it.feedback}"
+		"Goal: ${it.request}\n\nChecklist:\n${Str.join_with(standing, "\n")}\n\n${gate}\n\nEarlier attempts (the kept ones are in your working tree, committed):\n${history}${failed}\n\nThis is attempt ${it.round.to_str()}.${steering_text(it)}${feedback}"
+	}
+
+	## What a judge is told: never what the worker said.
+	judge_task : Str, Pipeline.Item, Bool -> Str
+	judge_task = |gate_cmd, it, committed| {
+		items = Pipeline.checklist(it)
+		before = items.map_with_index(|item, i| (item, (i + 1).to_str())).keep_if(|(item, _)| Pipeline.met(it, item)).map(|(_, n)| n)
+		latest = if committed "\n- .legion/attempt.patch: the latest attempt's change alone" else ""
+		earlier = if before.is_empty() or !committed "" else "\n\nBefore the latest attempt, an earlier judge found these items met: ${Str.join_with(before, ", ")}. That is a claim to check like any other; it matters only for telling `broken` from `not_met`."
+		gate = if gate_cmd == "" or !committed "" else "\n\nThe repository's quality gate (`${gate_cmd}`) passes on this work."
+		said = if it.steers.is_empty() "" else "\n\nNotes the person gave the worker along the way. Read the checklist in their light:\n${Str.join_with(it.steers.map(|s| "- ${s.note}"), "\n")}"
+		"The goal, in the person's words:\n\n${it.request}\n\nThe checklist:\n${numbered(items)}${said}\n\nThe work is in your working directory, committed on top of ${short(it.base)}. Also there, put by legion and no part of the work:\n- .legion/goal.patch: everything changed since the work began${latest}${gate}${earlier}"
+	}
+
+	numbered : List(Str) -> Str
+	numbered = |items| Str.join_with(items.map_with_index(|item, i| "${(i + 1).to_str()}. ${item}"), "\n")
 
 	# ---- final review ----------------------------------------------------
 

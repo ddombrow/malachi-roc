@@ -37,6 +37,10 @@ Journal := [].{
 		## A person's note to a chase, for every attempt or one; `now` ends
 		## the attempt under way.
 		Steered({ id : Str, target : Pipeline.Target, now : Bool, note : Str }),
+		## A goal's checklist, drafted or changed.
+		Listed({ id : Str, items : List(Str) }),
+		## The judge's findings on the goal's work as kept in a round.
+		Assessed({ id : Str, round : U64, marks : List(Pipeline.Mark) }),
 		## An attempt's chaser is about to get its task, with the notes so far.
 		Began({ id : Str, round : U64 }),
 		## The step failed on a usage or rate limit: retry it on its own once
@@ -70,10 +74,12 @@ Journal := [].{
 				Paused(e) => ["paused", e.id, e.until_ms.to_str()]
 				Chasing(e) => {
 					c = e.chase
-					["chase", e.id, c.bench, c.metric, c.budget_micros.to_str(), c.tokens.to_str(), c.runs.to_str(), c.min_gain_bp.to_str(), Str.join_with(c.lock, "\n"), c.model]
+					["chase", e.id, c.bench, c.metric, c.budget_micros.to_str(), c.tokens.to_str(), c.runs.to_str(), c.min_gain_bp.to_str(), Str.join_with(c.lock, "\n"), c.model, c.judge]
 				}
 				Measured(e) => ["measured", e.id, e.measure.round.to_str(), e.measure.value, e.measure.status, e.measure.note]
 				Steered(e) => ["steer", e.id, target_name(e.target), bool(e.now), e.note]
+				Listed(e) => ["list", e.id, Str.join_with(e.items, "\n")]
+				Assessed(e) => ["assessed", e.id, e.round.to_str(), Str.join_with(e.marks.map(|m| "${bool(m.met)}\t${escape(m.item)}\t${escape(m.why)}"), "\n")]
 				Began(e) => ["began", e.id, e.round.to_str()]
 				At(e) => ["at", e.id, e.version.to_str()]
 			}
@@ -90,6 +96,8 @@ Journal := [].{
 			Chasing(e) => e.id
 			Measured(e) => e.id
 			Steered(e) => e.id
+			Listed(e) => e.id
+			Assessed(e) => e.id
 			Began(e) => e.id
 			Created(e) => e.id
 			Based(e) => e.id
@@ -137,14 +145,31 @@ Journal := [].{
 			["paused", id, until] => Ok(Paused({ id, until_ms: num(until)? }))
 			# Chases journaled before they had their own model.
 			["chase", _, _, _, _, _, _, _, _] => decode("${line}\t")
-			["chase", id, bench, metric, budget, tokens, runs, gain, lock, model] =>
-				Ok(Chasing({ id, chase: { bench, metric, budget_micros: num(budget)?, tokens: num(tokens)?, runs: num(runs)?, min_gain_bp: num(gain)?, lock: Str.split_on(lock, "\n").keep_if(|l| l != ""), model } }))
+			# Nor, before goals, a judge's.
+			["chase", _, _, _, _, _, _, _, _, _] => decode("${line}\t")
+			["chase", id, bench, metric, budget, tokens, runs, gain, lock, model, judge] =>
+				Ok(Chasing({ id, chase: { bench, metric, budget_micros: num(budget)?, tokens: num(tokens)?, runs: num(runs)?, min_gain_bp: num(gain)?, lock: Str.split_on(lock, "\n").keep_if(|l| l != ""), model, judge } }))
 			["measured", id, round, value, status, note] => Ok(Measured({ id, measure: { round: num(round)?, value, status, note } }))
 			["steer", id, target, now, note] => Ok(Steered({ id, target: target_of(target)?, now: flag(now)?, note }))
+			["list", id, items] => Ok(Listed({ id, items: Str.split_on(items, "\n").keep_if(|l| l != "") }))
+			["assessed", id, round, marks] => Ok(Assessed({ id, round: num(round)?, marks: marks_of(marks)? }))
 			["began", id, round] => Ok(Began({ id, round: num(round)? }))
 			["at", id, version] => Ok(At({ id, version: num(version)? }))
 			_ => bad
 		}
+	}
+
+	marks_of : Str -> Try(List(Pipeline.Mark), [BadEntry(Str)])
+	marks_of = |text| {
+		var $marks = []
+		for line in Str.split_on(text, "\n") {
+			match Str.split_on(line, "\t").map(unescape) {
+				[met, item, why] => { $marks = $marks.append({ item, met: flag(met)?, why }) }
+				[""] => {}
+				_ => return Err(BadEntry("not a judge's finding: ${line}"))
+			}
+		}
+		Ok($marks)
 	}
 
 	target_name : Pipeline.Target -> Str
@@ -228,7 +253,10 @@ expect {
 	entries = [
 		At({ id: "1", version: 7 }),
 		Paused({ id: "1", until_ms: 1797200000000 }),
-		Chasing({ id: "1", chase: { bench: "go test -bench=. -run=^$ ./...", metric: "BenchmarkParse ns/op", budget_micros: 5_000_000, tokens: 0, runs: 3, min_gain_bp: 200, lock: [":(glob)**/*_test.go", "bench"], model: "opencode-go/claude-haiku-5-5" } }),
+		Chasing({ id: "1", chase: { bench: "go test -bench=. -run=^$ ./...", metric: "BenchmarkParse ns/op", budget_micros: 5_000_000, tokens: 0, runs: 3, min_gain_bp: 200, lock: [":(glob)**/*_test.go", "bench"], model: "opencode-go/claude-haiku-5-5", judge: "x/y" } }),
+		Listed({ id: "1", items: ["every public function has an example", "a\tb \\ c"] }),
+		Assessed({ id: "1", round: 2, marks: [{ item: "a\tb", met: True, why: "src/x.rs:3\nand \\t" }, { item: "c", met: False, why: "" }] }),
+		Assessed({ id: "1", round: 3, marks: [] }),
 		Steered({ id: "1", target: Every, now: False, note: "prefer\nsafe code" }),
 		Steered({ id: "1", target: Next, now: True, note: "try SIMD" }),
 		Steered({ id: "1", target: Attempt(9), now: False, note: "x" }),

@@ -252,13 +252,14 @@ Site := [].{
 			}
 			["tune", id] => {
 				text = |name| signals.text_of("tune${name}${id}")
+				picked = |m| if m.trim() == "" "default" else m
 				match load!(home) {
 					Err(SiteFailed(msg)) => Err(msg)
 					Ok(model) =>
 						match Legion.find(model, id) {
 							Err(Refused(why)) => Err(why)
 							Ok(it) =>
-								match Chases.tune(it.chase, { budget: text("budget"), tokens: text("tokens"), runs: text("runs"), min_gain: text("gain"), model: (if text("model").trim() == "" "default" else text("model")) }) {
+								match Chases.tune(it.chase, { budget: text("budget"), tokens: text("tokens"), runs: text("runs"), min_gain: text("gain"), model: picked(text("model")), judge: picked(text("judge")) }) {
 									Err(why) => Err(why)
 									Ok(chase) if chase == it.chase => Ok({ message: "Nothing changed.", go: "" })
 									Ok(chase) =>
@@ -282,6 +283,7 @@ Site := [].{
 					min_gain: text("gain"),
 					lock: Str.split_on(text("lock"), " ").keep_if(|l| l != ""),
 					model: text("model"),
+					judge: "",
 				}
 				match (Chases.settings(given), load!(home)) {
 					(Err(why), _) => Err(why)
@@ -293,6 +295,43 @@ Site := [].{
 						}
 				}
 			}
+			["goalin", n] => {
+				text = |name| signals.text_of("goal${name}${n}")
+				given = { budget: text("budget"), tokens: text("tokens"), model: text("model"), judge: text("judge") }
+				match (Chases.goal_settings(given), load!(home)) {
+					(Err(why), _) => Err(why)
+					(_, Err(SiteFailed(msg))) => Err(msg)
+					(Ok(chase), Ok(model)) =>
+						match Pages.projects(model).find_first(|p| p.n.to_str() == n) {
+							Ok(p) => start_chase!(home, p.repo, text("goal").trim(), "goal", chase)
+							Err(_) => Err("no project ${n}")
+						}
+				}
+			}
+			# A goal's checklist from its page, one item a line: saved, or
+			# saved and approved at the version the page showed.
+			["list", id, how, version, signal] =>
+				match (load!(home).map_ok(|m| Legion.find(m, id)), U64.from_str(version)) {
+					(Err(SiteFailed(msg)), _) => Err(msg)
+					(Ok(Err(Refused(why))), _) => Err(why)
+					(_, Err(_)) => Err("not a version: ${version}")
+					(Ok(Ok(it)), Ok(v)) => {
+						items = Str.split_on(signals.text_of(signal), "\n").map(Str.trim).keep_if(|l| l != "")
+						listed = if items == Pipeline.checklist(it) [] else [Listed({ id, items })]
+						reason = signals.text_of("reason${signal}").trim()
+						approving = how == "approve"
+						entries = if approving [At({ id, version: v })].concat(listed).append(Decided({ id, choice: Approve, reason })) else listed
+						if entries.is_empty() {
+							Ok({ message: "Nothing changed.", go: "" })
+						} else {
+							match record!(home, entries) {
+								Ok({}) => Ok({ message: if approving "#${id}: checklist approved; work starts." else "#${id}: checklist saved; the next attempt works from it.", go: "" })
+								Err(Refused(why)) => Err("#${id}: ${why}")
+								Err(SiteFailed(msg)) => Err(msg)
+							}
+						}
+					}
+				}
 			["newin", n, signal] =>
 				match load!(home) {
 					Ok(model) =>
@@ -454,7 +493,7 @@ Site := [].{
 	start! : Str, Str, Str, Str => Try({ message : Str, go : Str }, Str)
 	start! = |home, repo, request, workflow| start_chase!(home, repo, request, workflow, Pipeline.no_chase)
 
-	## A new item, chasing a benchmark if `chase` names one.
+	## A new item, with what it chases or pursues, if anything.
 	start_chase! : Str, Str, Str, Str, Pipeline.Chase => Try({ message : Str, go : Str }, Str)
 	start_chase! = |home, repo, request, workflow, chase|
 		if repo == "" or request == "" {
@@ -466,7 +505,7 @@ Site := [].{
 					found = Gate.detect!(top)
 					batch = |model| {
 						id = Legion.next_id(model)
-						created = [Created({ id, repo: top, request, workflow })].concat(if chase.bench == "" [] else [Chasing({ id, chase })])
+						created = [Created({ id, repo: top, request, workflow })].concat(if chase == Pipeline.no_chase [] else [Chasing({ id, chase })])
 						if Legion.gate(model, top).is_err() created.append(Gated({ repo: top, cmd: found.cmd })) else created
 					}
 					match record_with!(home, batch) {
@@ -633,6 +672,7 @@ Site := [].{
 			check_output: tail(read!("logs/checks-${round}.txt"), 150),
 			gate_output: tail(read!("logs/gate-${gate_round.to_str()}.txt"), 150),
 			gate_round,
+			notes: md!(read!("spec/notes.md")),
 			diff: read!("review/diff-${round}.patch"),
 		}
 	}

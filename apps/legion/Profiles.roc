@@ -49,6 +49,7 @@ Profiles := [].{
 		{ ..blank("builder"), note: "Implements the spec until the checks pass.", thinking: "medium", max_cost: 1.0 },
 		{ ..blank("verifier"), note: "Judges the builder's diff against the spec with fresh eyes.", thinking: "medium", max_cost: 0.5 },
 		{ ..blank("reviewer"), note: "A last look: does the work meet the original request?", thinking: "medium", max_cost: 0.4 },
+		{ ..blank("judge"), note: "Writes a goal's checklist and judges each attempt at it. Best on another provider's model than the worker's.", thinking: "medium" },
 	]
 
 	## A model as malachi names it: "provider/model" (a model may have
@@ -116,6 +117,8 @@ Profiles := [].{
 			Build => ["builder"]
 			Verify => ["verifier"]
 			Chase => ["chaser"]
+			ListGoal => ["drafter"]
+			Pursue => ["worker", "judge"]
 			Judge => {
 				role = Workflow.attr(n.attrs, "role")
 				[if role == "" "reviewer" else role]
@@ -264,8 +267,8 @@ expect {
 }
 
 # A file gets the built-in profiles it lacks; bad values are refused.
-expect Profiles.decode("{\"profiles\": []}").map_ok(|ps| ps.map(|p| p.name)) == Ok(["default", "scout", "spec", "checker", "builder", "verifier", "reviewer"])
-expect Profiles.decode("{\"profiles\": [{\"name\": \"deep\"}, {\"name\": \"builder\", \"max_cost\": 3}]}").map_ok(|ps| ps.map(|p| p.name)) == Ok(["default", "deep", "builder", "scout", "spec", "checker", "verifier", "reviewer"])
+expect Profiles.decode("{\"profiles\": []}").map_ok(|ps| ps.map(|p| p.name)) == Ok(["default", "scout", "spec", "checker", "builder", "verifier", "reviewer", "judge"])
+expect Profiles.decode("{\"profiles\": [{\"name\": \"deep\"}, {\"name\": \"builder\", \"max_cost\": 3}]}").map_ok(|ps| ps.map(|p| p.name)) == Ok(["default", "deep", "builder", "scout", "spec", "checker", "verifier", "reviewer", "judge"])
 expect Profiles.decode("{\"profiles\": [{\"name\": \"x\", \"thinking\": \"lots\"}]}").is_err()
 expect Profiles.decode("{\"profiles\": [{\"name\": \"x\"}, {\"name\": \"x\"}]}").is_err()
 
